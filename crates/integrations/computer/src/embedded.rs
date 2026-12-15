@@ -134,6 +134,12 @@ pub struct DesktopSession {
     next_fence: u64,
 }
 
+impl Drop for DesktopSession {
+    fn drop(&mut self) {
+        macos::flush_pending_clipboard_restore();
+    }
+}
+
 impl DesktopSession {
     #[must_use]
     pub fn new(gate: Arc<ControlGate>) -> Self {

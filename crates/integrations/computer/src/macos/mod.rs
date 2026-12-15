@@ -272,6 +272,19 @@ pub(crate) fn clipboard_write_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+static PENDING_CLIP_RESTORE: std::sync::Mutex<Option<thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn flush_pending_clipboard_restore() {
+    let handle = PENDING_CLIP_RESTORE
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+}
+
 pub(crate) fn paste(pid: i64, text: &str) -> Result<String, String> {
     let saved = clipboard_read().ok();
     clipboard_write_text(text)?;
@@ -279,7 +292,7 @@ pub(crate) fn paste(pid: i64, text: &str) -> Result<String, String> {
     let chord = Chord::parse("cmd+v")?;
     let pressed = press_key(pid, &chord, None);
     let guard = crate::session::ClipboardGuard::new(saved, text);
-    let _ = thread::Builder::new()
+    if let Ok(handle) = thread::Builder::new()
         .name("nanocode-clip-restore".into())
         .spawn(move || {
             thread::sleep(Duration::from_millis(180));
@@ -287,7 +300,11 @@ pub(crate) fn paste(pid: i64, text: &str) -> Result<String, String> {
             if let Some(previous) = guard.restore_value(current.as_deref()) {
                 let _ = clipboard_write_text(previous);
             }
-        });
+        })
+        && let Ok(mut slot) = PENDING_CLIP_RESTORE.lock()
+    {
+        *slot = Some(handle);
+    }
     pressed?;
     Ok("Pasted text.".into())
 }
