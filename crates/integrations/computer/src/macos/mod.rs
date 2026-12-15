@@ -4,7 +4,7 @@ pub(crate) mod capture;
 use crate::{
     App, Button, Chord, Direction,
     keys::{Key, Modifiers, mac},
-    stream::CachedWindow,
+    stream::{CachedWindow, DEFAULT_KEY_DELAY_US},
 };
 use ax::Element;
 use std::{
@@ -16,8 +16,6 @@ use std::{
 };
 
 const UNMAPPED_KEY: u16 = 0;
-const KEYS_PER_PAUSE: usize = 16;
-const TYPING_PAUSE: Duration = Duration::from_millis(6);
 const MAX_AX_SUMMARY_NODES: usize = 128;
 const LOCKED: &str = "The screen is locked, and macOS hides every app's windows until it is unlocked, so nothing ran.";
 
@@ -226,7 +224,8 @@ pub(crate) fn press_key(
 
 pub(crate) fn type_keys(pid: i64, text: &str) -> String {
     let mut units = [0u16; 2];
-    for (typed, c) in text.chars().enumerate() {
+    let key_delay = Duration::from_micros(DEFAULT_KEY_DELAY_US);
+    for c in text.chars() {
         let chord = Chord {
             key: Key::Char(c),
             modifiers: Modifiers::default(),
@@ -236,9 +235,7 @@ pub(crate) fn type_keys(pid: i64, text: &str) -> String {
         for down in [true, false] {
             ax::post_key(pid as i32, code, flags, down, Some(unit));
         }
-        if typed % KEYS_PER_PAUSE == KEYS_PER_PAUSE - 1 {
-            thread::sleep(TYPING_PAUSE);
-        }
+        thread::sleep(key_delay);
     }
     "Typed text.".into()
 }

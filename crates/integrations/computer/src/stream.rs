@@ -7,6 +7,11 @@ pub const BATCH_STEPS_MAX: usize = 64;
 pub const HOLD_DURATION_MAX_MS: u64 = 10_000;
 pub const WAIT_BUDGET_MAX_MS: u64 = 10_000;
 pub const FRAME_RING_DEPTH: usize = 3;
+pub const DEFAULT_KEY_DELAY_US: u64 = 250;
+pub const MAX_KEY_DELAY_US: u64 = 50_000;
+pub const DEFAULT_CLICK_QUIET_MS: u64 = 350;
+pub const DEFAULT_POINTER_QUIET_MS: u64 = 450;
+pub const DEFAULT_KEYBOARD_QUIET_MS: u64 = 400;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -56,10 +61,17 @@ pub mod sim {
         DropFramelessDelegation,
         WrongQuicksilverHeader,
         ReplSkipInterrupt,
+        DropInkPrimitives,
+        CorruptInkCoords,
+        IgnoreQuietPeriod,
+        ExcessiveKeyDelay,
+        BreakWebRtcCallFlow,
+        UnboundedSidebandBackoff,
+        UnboundedAudioFrameQueue,
     }
 
     impl Mutation {
-        pub const ALL: [Self; 37] = [
+        pub const ALL: [Self; 44] = [
             Self::AcceptStaleFrame,
             Self::AcceptReorderedFrame,
             Self::SkipFocusCheck,
@@ -97,6 +109,13 @@ pub mod sim {
             Self::DropFramelessDelegation,
             Self::WrongQuicksilverHeader,
             Self::ReplSkipInterrupt,
+            Self::DropInkPrimitives,
+            Self::CorruptInkCoords,
+            Self::IgnoreQuietPeriod,
+            Self::ExcessiveKeyDelay,
+            Self::BreakWebRtcCallFlow,
+            Self::UnboundedSidebandBackoff,
+            Self::UnboundedAudioFrameQueue,
         ];
 
         #[must_use]
@@ -140,6 +159,13 @@ pub mod sim {
                 Self::DropFramelessDelegation => "drop_frameless_delegation",
                 Self::WrongQuicksilverHeader => "wrong_quicksilver_header",
                 Self::ReplSkipInterrupt => "repl_skip_interrupt",
+                Self::DropInkPrimitives => "drop_ink_primitives",
+                Self::CorruptInkCoords => "corrupt_ink_coords",
+                Self::IgnoreQuietPeriod => "ignore_quiet_period",
+                Self::ExcessiveKeyDelay => "excessive_key_delay",
+                Self::BreakWebRtcCallFlow => "break_webrtc_call_flow",
+                Self::UnboundedSidebandBackoff => "unbounded_sideband_backoff",
+                Self::UnboundedAudioFrameQueue => "unbounded_audio_frame_queue",
             }
         }
 
@@ -1368,5 +1394,113 @@ pub fn step_line(action: &str, app_name: &str, args: &serde_json::Value) -> Stri
         "clipboard_read" => "Read clipboard".into(),
         "clipboard_write" => "Updated clipboard".into(),
         other => format!("Ran {other} on {target}"),
+    }
+}
+
+pub fn validated_key_delay_us(us: Option<u64>) -> Result<u64, String> {
+    if sim::mutated(sim::Mutation::ExcessiveKeyDelay) {
+        return Ok(us.unwrap_or(MAX_KEY_DELAY_US + 10_000));
+    }
+    let delay = us.unwrap_or(DEFAULT_KEY_DELAY_US);
+    if delay > MAX_KEY_DELAY_US {
+        return Err(format!(
+            "Key delay {delay} us exceeds maximum {MAX_KEY_DELAY_US} us."
+        ));
+    }
+    Ok(delay)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct QuietState {
+    click_until_ms: u64,
+    pointer_until_ms: u64,
+    keyboard_until_ms: u64,
+}
+
+pub struct InputQuietGuard {
+    state: Atom<QuietState>,
+    click_quiet_ms: u64,
+    pointer_quiet_ms: u64,
+    keyboard_quiet_ms: u64,
+}
+
+impl Default for InputQuietGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InputQuietGuard {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_windows(
+            DEFAULT_CLICK_QUIET_MS,
+            DEFAULT_POINTER_QUIET_MS,
+            DEFAULT_KEYBOARD_QUIET_MS,
+        )
+    }
+
+    #[must_use]
+    pub fn with_windows(click_quiet_ms: u64, pointer_quiet_ms: u64, keyboard_quiet_ms: u64) -> Self {
+        Self {
+            state: Atom::new(QuietState::default()),
+            click_quiet_ms,
+            pointer_quiet_ms,
+            keyboard_quiet_ms,
+        }
+    }
+
+    pub fn on_user_click(&self, now_ms: u64) {
+        let until = now_ms.saturating_add(self.click_quiet_ms);
+        self.state.update(|state| {
+            state.click_until_ms = state.click_until_ms.max(until);
+        });
+    }
+
+    pub fn on_user_pointer(&self, now_ms: u64) {
+        let until = now_ms.saturating_add(self.pointer_quiet_ms);
+        self.state.update(|state| {
+            state.pointer_until_ms = state.pointer_until_ms.max(until);
+        });
+    }
+
+    pub fn on_user_keyboard(&self, now_ms: u64) {
+        let until = now_ms.saturating_add(self.keyboard_quiet_ms);
+        self.state.update(|state| {
+            state.keyboard_until_ms = state.keyboard_until_ms.max(until);
+        });
+    }
+
+    #[must_use]
+    pub fn quiet_wait_ms(&self, now_ms: u64, action: &str) -> u64 {
+        if sim::mutated(sim::Mutation::IgnoreQuietPeriod) {
+            return 0;
+        }
+        let state = self.state.read(|s| *s);
+        let until = match action {
+            "observe"
+            | "list_apps"
+            | "list_windows"
+            | "screen_annotate"
+            | "stream_status"
+            | "interrupt"
+            | "resume"
+            | "turn_ended" => 0,
+            "click" | "drag" | "scroll" | "pointer" | "move" | "mouse" => {
+                state.click_until_ms.max(state.pointer_until_ms)
+            }
+            "type_text"
+            | "press_key"
+            | "paste"
+            | "keyboard"
+            | "key"
+            | "set_value"
+            | "select_text" => state.keyboard_until_ms.max(state.click_until_ms),
+            _ => state
+                .click_until_ms
+                .max(state.pointer_until_ms)
+                .max(state.keyboard_until_ms),
+        };
+        until.saturating_sub(now_ms)
     }
 }

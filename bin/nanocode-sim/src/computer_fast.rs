@@ -4,23 +4,26 @@ use nanocode_computer::{
     App, Leases,
     session::{
         AdmitOutcome, AstraProfile, AstraWireSession, CONTEXT_APPEND_MAX_BYTES, ClipboardGuard,
-        HandoffAdmission, HandoffChannel, HandoffMode, ImageDetailMode, LiveHud, LiveStep,
-        SidebandCommand, StreamingStatementParser, WireTurnEvent, chunk_bem_context,
-        sideband_context_events, synth_pcm_wav,
+        HandoffAdmission, HandoffChannel, HandoffMode, ImageDetailMode, InkAction, LiveHud,
+        LiveStep, SidebandCommand, StreamingStatementParser, WireTurnEvent, chunk_bem_context,
+        is_supported_annotation_kind, parse_ink_commands, sideband_context_events, synth_pcm_wav,
     },
     stream::{
-        AudioWireOutcome, BATCH_STEPS_MAX, BatchStep, CaptureSource, ControlGate, DesktopMode,
-        DispatchState, FastLoop, FocusTarget, Frame, FrameAccept, FrameFlow, Freshness,
-        HOLD_DURATION_MAX_MS, InterruptReason, ObservationMode, ObservationStep, SteerEvent,
-        SteerQueue, StepExecutor, TargetCache, WAIT_BUDGET_MAX_MS, WindowStream, check_deadline,
-        evaluate_freshness, hash_bytes, repl_should_abort, run_batch, settle_budget_for_action,
-        sim as stream_sim, step_line, validate_hold_duration_ms, validate_wait_budget_ms,
+        AudioWireOutcome, BATCH_STEPS_MAX, BatchStep, CaptureSource, ControlGate,
+        DEFAULT_CLICK_QUIET_MS, DEFAULT_KEY_DELAY_US, DEFAULT_KEYBOARD_QUIET_MS,
+        DEFAULT_POINTER_QUIET_MS, DesktopMode, DispatchState, FastLoop, FocusTarget, Frame,
+        FrameAccept, FrameFlow, Freshness, HOLD_DURATION_MAX_MS, InputQuietGuard, InterruptReason,
+        MAX_KEY_DELAY_US, ObservationMode, ObservationStep, SteerEvent, SteerQueue, StepExecutor,
+        TargetCache, WAIT_BUDGET_MAX_MS, WindowStream, check_deadline, evaluate_freshness,
+        hash_bytes, repl_should_abort, run_batch, settle_budget_for_action, sim as stream_sim,
+        step_line, validate_hold_duration_ms, validate_wait_budget_ms, validated_key_delay_us,
     },
     ax_diff::{AxDiffEngine, AxNode},
     voice::{
-        BemChannelParser, BemPhase, CHATGPT_REALTIME_MODEL, PersistentWsPool, VoiceAction,
-        VoiceConfig, VoicePipe, chatgpt_live_sideband_url, chatgpt_realtime_alpha_header,
-        parse_call_id_from_location,
+        BemChannelParser, BemPhase, CHATGPT_REALTIME_CALLS_URL, CHATGPT_REALTIME_MODEL, CallState,
+        PersistentWsPool, RealtimeCallSession, SIDEBAND_RECONNECT_MAX_MS, VoiceAction, VoiceConfig,
+        VoicePipe, WEBRTC_INPUT_FRAME_SAMPLES, WEBRTC_MAX_QUEUED_FRAMES, chatgpt_live_sideband_url,
+        chatgpt_realtime_alpha_header, parse_call_id_from_location,
     },
 };
 
@@ -730,6 +733,9 @@ fn run(seed: u64, stats: &mut ComputerFastStats) -> Result<u64, String> {
     run_sky_ax_and_settle_phase(&mut rng, &mut digest)?;
     run_frameless_voice_and_bem_phase(&mut rng, &mut digest)?;
     run_repl_interrupt_phase(&mut rng, &mut digest)?;
+    run_ink_dsl_and_fuzz_phase(&mut rng, &mut digest)?;
+    run_quiet_guard_phase(&mut rng, &mut digest)?;
+    run_webrtc_call_lifecycle_phase(&mut rng, &mut digest)?;
     run_sideband_phase(&mut rng, stats, &mut digest)?;
     for _ in 0..rounds {
         stats.rounds += 1;
@@ -1455,6 +1461,336 @@ fn run_repl_interrupt_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), Strin
         ));
     }
     *digest = fnv(*digest, &(executed as u64).to_le_bytes());
+    Ok(())
+}
+
+fn check_ink_annotation_invariants(ann: &nanocode_computer::session::ScreenAnnotation) -> Result<(), String> {
+    if !is_supported_annotation_kind(&ann.kind) {
+        return Err(format!("unsupported annotation kind {:?}", ann.kind));
+    }
+    if !ann.x.is_finite() || !(0.0..=1.0).contains(&ann.x) {
+        return Err(format!("invalid ink x coord: {}", ann.x));
+    }
+    if !ann.y.is_finite() || !(0.0..=1.0).contains(&ann.y) {
+        return Err(format!("invalid ink y coord: {}", ann.y));
+    }
+    if let Some(x2) = ann.x2
+        && (!x2.is_finite() || !(0.0..=1.0).contains(&x2))
+    {
+        return Err(format!("invalid ink x2 coord: {x2}"));
+    }
+    if let Some(y2) = ann.y2
+        && (!y2.is_finite() || !(0.0..=1.0).contains(&y2))
+    {
+        return Err(format!("invalid ink y2 coord: {y2}"));
+    }
+    if let Some(r) = ann.radius
+        && (!r.is_finite() || r < 0.0)
+    {
+        return Err(format!("invalid ink radius: {r}"));
+    }
+    if let Some(sw) = ann.stroke_width
+        && (!sw.is_finite() || sw <= 0.0)
+    {
+        return Err(format!("invalid ink stroke_width: {sw}"));
+    }
+    for &(px, py) in &ann.points {
+        if !px.is_finite() || !py.is_finite() || !(0.0..=1.0).contains(&px) || !(0.0..=1.0).contains(&py) {
+            return Err(format!("invalid ink polyline point: ({px}, {py})"));
+        }
+    }
+    Ok(())
+}
+
+fn run_ink_dsl_and_fuzz_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
+    let script = "platter 0.05,0.08,0.45,0.32 tint #10203080 radius 16 id card1
+label 0.08,0.12 #ffffff size lg id title1 : [[sf:checkmark.circle.fill]] Ship Ready
+line 0.1,0.2,0.8,0.2 #00ff88 width 2.5 id l1
+arrow 0.2,0.3,0.7,0.6 #ff8800 width 3 id a1
+polyline 0.1,0.1 0.3,0.4 0.6,0.2 #38bdf8 width 2 id p1
+pen 0.15,0.15 0.25,0.35 0.45,0.25 #a855f7 width 1.5 id pen1
+circle 0.5,0.5,0.12 #22c55e fill #22c55e40 width 2 id c1
+rect 0.6,0.6,0.9,0.85 #eab308 fill #eab30830 width 2 id r1
+erase l1
+clear
+";
+    let actions = parse_ink_commands(script);
+    if actions.len() != 10 {
+        return Err(format!(
+            "parse_ink_commands expected 10 actions, got {}",
+            actions.len()
+        ));
+    }
+    let hud = LiveHud::new();
+    let mut saw_symbol = false;
+    for action in &actions {
+        match action {
+            InkAction::Upsert(ann) => {
+                check_ink_annotation_invariants(ann)?;
+                let j = ann.to_json();
+                if j["kind"].as_str() != Some(ann.kind.as_str()) {
+                    return Err(format!("to_json kind mismatch: {j}"));
+                }
+                if ann.id == "title1" {
+                    if ann.symbol.as_deref() != Some("checkmark.circle.fill")
+                        || ann.text.as_deref() != Some("[[sf:checkmark.circle.fill]] Ship Ready")
+                    {
+                        return Err(format!("label sf symbol extraction failed: {ann:?}"));
+                    }
+                    if j["symbol"].as_str() != Some("checkmark.circle.fill") {
+                        return Err(format!("to_json missing symbol: {j}"));
+                    }
+                    saw_symbol = true;
+                }
+                if ann.id == "p1" && ann.points.len() != 3 {
+                    return Err(format!("polyline expected 3 points, got {}", ann.points.len()));
+                }
+                hud.upsert_annotation(ann.clone(), 100);
+            }
+            InkAction::Erase(id) => hud.remove_annotation(id, 101),
+            InkAction::Clear => hud.clear_annotations(102),
+        }
+    }
+    if !saw_symbol {
+        return Err("missing label with SF symbol in parsed ink actions".into());
+    }
+    if !hud.snapshot().annotations.is_empty() {
+        return Err("clear ink action did not clear HUD annotations".into());
+    }
+
+    let bad_script = "line NaN,0.1,0.2,0.3\ncircle 0.5,inf,0.1\nrect -inf,0,1,1\npolyline 0.1,0.2\n";
+    let bad_actions = parse_ink_commands(bad_script);
+    if !bad_actions.is_empty() {
+        return Err(format!(
+            "parse_ink_commands accepted non-finite or malformed lines: {bad_actions:?}"
+        ));
+    }
+
+    let clamped = parse_ink_commands("line -5.0,2.5,99.0,-1.0 #fff width 2 id clamp1");
+    if clamped.len() != 1 {
+        return Err("clamped finite line was unexpectedly rejected".into());
+    }
+    if let InkAction::Upsert(ann) = &clamped[0] {
+        check_ink_annotation_invariants(ann)?;
+        if (ann.x - 0.0).abs() > f64::EPSILON
+            || (ann.y - 1.0).abs() > f64::EPSILON
+            || ann.x2 != Some(1.0)
+            || ann.y2 != Some(0.0)
+        {
+            return Err(format!("ink coordinate clamping failed: {ann:?}"));
+        }
+    }
+
+    let fuzz_tokens: [&str; 28] = [
+        "platter", "label", "line", "arrow", "polyline", "pen", "circle", "rect", "erase", "clear",
+        "0.25,0.75", "-9.5,4.2,1.5,0.5", "0.5,0.5,0.2", "NaN,0.1", "inf,-inf", "1e309,0",
+        "tint", "fill", "radius", "width", "size", "id", "#ff00aa", ":", "[[sf:bolt.fill]]",
+        ";\n", "sky.click({x:1});", "π✓🚀",
+    ];
+    let mut fuzz_total = 0u64;
+    for _ in 0..30 {
+        let count = 3 + rng.range(0, 10) as usize;
+        let mut s = String::new();
+        for idx in 0..count {
+            if idx > 0 {
+                let sep = match rng.below(4) {
+                    0 => " ",
+                    1 => "\n",
+                    2 => ",",
+                    _ => ";",
+                };
+                s.push_str(sep);
+            }
+            let tok = fuzz_tokens[(rng.draw() as usize) % fuzz_tokens.len()];
+            s.push_str(tok);
+        }
+        let parsed = parse_ink_commands(&s);
+        for action in &parsed {
+            if let InkAction::Upsert(ann) = action {
+                check_ink_annotation_invariants(ann)?;
+            }
+        }
+        fuzz_total += parsed.len() as u64;
+
+        let mut stmt_parser = StreamingStatementParser::new();
+        let bytes = s.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let mut end = (pos + 1 + rng.range(0, 5) as usize).min(bytes.len());
+            while end < bytes.len() && !s.is_char_boundary(end) {
+                end += 1;
+            }
+            fuzz_total += stmt_parser.push_delta(&s[pos..end]).len() as u64;
+            pos = end;
+        }
+        fuzz_total += stmt_parser.finish().len() as u64;
+    }
+    *digest = fnv(*digest, &fuzz_total.to_le_bytes());
+    Ok(())
+}
+
+fn run_quiet_guard_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
+    let default_delay = validated_key_delay_us(None)?;
+    if default_delay != DEFAULT_KEY_DELAY_US || default_delay > MAX_KEY_DELAY_US {
+        return Err(format!(
+            "default key delay mismatch: got {default_delay} us (expected {DEFAULT_KEY_DELAY_US} us)"
+        ));
+    }
+    if validated_key_delay_us(Some(MAX_KEY_DELAY_US))? != MAX_KEY_DELAY_US {
+        return Err("MAX_KEY_DELAY_US was not accepted".into());
+    }
+    let over = MAX_KEY_DELAY_US + 1 + rng.range(0, 10_000);
+    if validated_key_delay_us(Some(over)).is_ok() {
+        return Err(format!("excessive key delay {over} us was accepted"));
+    }
+
+    let guard = InputQuietGuard::new();
+    let t0 = 10_000 + rng.range(0, 50_000);
+    guard.on_user_click(t0);
+    let click_wait = guard.quiet_wait_ms(t0 + 100, "click");
+    if click_wait != DEFAULT_CLICK_QUIET_MS - 100 {
+        return Err(format!(
+            "click quiet period violated: got {click_wait}ms expected {}ms",
+            DEFAULT_CLICK_QUIET_MS - 100
+        ));
+    }
+    if guard.quiet_wait_ms(t0 + DEFAULT_CLICK_QUIET_MS, "click") != 0 {
+        return Err("click quiet period did not expire cleanly".into());
+    }
+    if guard.quiet_wait_ms(t0 + 50, "observe") != 0 {
+        return Err("read-only observe should not wait on quiet period".into());
+    }
+
+    let t1 = t0 + 1_000;
+    guard.on_user_pointer(t1);
+    let ptr_wait = guard.quiet_wait_ms(t1 + 50, "drag");
+    if ptr_wait != DEFAULT_POINTER_QUIET_MS - 50 {
+        return Err(format!(
+            "pointer quiet period violated: got {ptr_wait}ms expected {}ms",
+            DEFAULT_POINTER_QUIET_MS - 50
+        ));
+    }
+
+    let t2 = t1 + 1_000;
+    guard.on_user_keyboard(t2);
+    let kb_wait = guard.quiet_wait_ms(t2 + 50, "type_text");
+    if kb_wait != DEFAULT_KEYBOARD_QUIET_MS - 50 {
+        return Err(format!(
+            "keyboard quiet period violated: got {kb_wait}ms expected {}ms",
+            DEFAULT_KEYBOARD_QUIET_MS - 50
+        ));
+    }
+
+    *digest = fnv(*digest, &(click_wait + ptr_wait + kb_wait + default_delay).to_le_bytes());
+    Ok(())
+}
+
+fn run_webrtc_call_lifecycle_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
+    let headless = RealtimeCallSession::new(true, VoiceConfig::headless());
+    if headless
+        .build_call_http_spec("tok", None, "sess", "v=0\r\n", &[])
+        .is_ok()
+    {
+        return Err("headless RealtimeCallSession must reject build_call_http_spec".into());
+    }
+    let valid_frame = vec![0i16; WEBRTC_INPUT_FRAME_SAMPLES];
+    if headless.queue_pcm_frame(&valid_frame).is_ok() {
+        return Err("headless RealtimeCallSession must reject PCM frames".into());
+    }
+
+    let session = RealtimeCallSession::new(true, VoiceConfig::frameless_bidi(true));
+    if session.state() != CallState::Idle {
+        return Err("new RealtimeCallSession did not start Idle".into());
+    }
+    if session
+        .on_call_response(201, Some("/calls/rtc_early"), "v=0\r\n")
+        .is_ok()
+    {
+        return Err("on_call_response accepted before OfferCreated".into());
+    }
+
+    let spec = session.build_call_http_spec(
+        "bearer-tok",
+        Some("acct-42"),
+        "sess-99",
+        "v=0\r\ns=-\r\n",
+        &[serde_json::json!({"role": "system", "text": "voice"})],
+    )?;
+    if spec.url != CHATGPT_REALTIME_CALLS_URL {
+        return Err(format!("wrong ChatGPT WebRTC calls URL: {}", spec.url));
+    }
+    if session.state() != CallState::OfferCreated {
+        return Err(format!(
+            "build_call_http_spec did not transition to OfferCreated: {:?}",
+            session.state()
+        ));
+    }
+    let has_alpha = spec
+        .headers
+        .iter()
+        .any(|(k, v)| k == "OpenAI-Alpha" && v == "quicksilver=v2");
+    let has_acct = spec
+        .headers
+        .iter()
+        .any(|(k, v)| k == "ChatGPT-Account-Id" && v == "acct-42");
+    if !has_alpha || !has_acct {
+        return Err(format!("missing required ChatGPT call headers: {:?}", spec.headers));
+    }
+
+    let call_id = format!("rtc_{}", rng.range(1000, 999_999));
+    let location = format!("https://chatgpt.com/backend-api/realtime/calls/{call_id}?intent=quicksilver");
+    let accepted = session.on_call_response(201, Some(&location), "v=0\r\na=answer\r\n")?;
+    let expected_sb = chatgpt_live_sideband_url(&call_id);
+    match accepted {
+        CallState::CallAccepted {
+            call_id: cid,
+            sideband_url,
+            ..
+        } if cid == call_id && sideband_url == expected_sb => {}
+        other => return Err(format!("unexpected CallAccepted state: {other:?}")),
+    }
+
+    let connected = session.mark_sideband_connected()?;
+    if connected != (CallState::SidebandConnected { call_id: call_id.clone() }) {
+        return Err(format!("unexpected SidebandConnected state: {connected:?}"));
+    }
+
+    let expected_backoffs = [200u64, 400, 800, 1600, 3200, 5000, 5000, 5000];
+    let mut backoff_sum = 0u64;
+    for expected in expected_backoffs {
+        let b = session.on_sideband_disconnected();
+        if b != expected || b > SIDEBAND_RECONNECT_MAX_MS {
+            return Err(format!(
+                "sideband reconnect backoff mismatch: got {b}ms expected {expected}ms (cap {SIDEBAND_RECONNECT_MAX_MS}ms)"
+            ));
+        }
+        backoff_sum += b;
+    }
+
+    let _ = session.mark_sideband_connected()?;
+    if session.on_sideband_disconnected() != 200 {
+        return Err("sideband reconnect backoff did not reset after reconnect".into());
+    }
+
+    if session.queue_pcm_frame(&[0i16; 160]).is_ok() {
+        return Err("non-480 sample PCM frame was accepted".into());
+    }
+    let mut max_depth = 0usize;
+    for _ in 0..(WEBRTC_MAX_QUEUED_FRAMES + 24) {
+        let depth = session.queue_pcm_frame(&valid_frame)?;
+        if depth > WEBRTC_MAX_QUEUED_FRAMES {
+            return Err(format!(
+                "WebRTC PCM audio queue exceeded bound: {depth} > {WEBRTC_MAX_QUEUED_FRAMES}"
+            ));
+        }
+        max_depth = max_depth.max(depth);
+    }
+    session.close();
+    if session.state() != CallState::Closed {
+        return Err("close() did not transition RealtimeCallSession to Closed".into());
+    }
+
+    *digest = fnv(*digest, &(backoff_sum + max_depth as u64).to_le_bytes());
     Ok(())
 }
 

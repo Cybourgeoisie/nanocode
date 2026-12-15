@@ -615,6 +615,25 @@ pub struct ChecklistItem {
     pub done: bool,
 }
 
+pub const SUPPORTED_ANNOTATION_KINDS: [&str; 11] = [
+    "text",
+    "checklist",
+    "highlight",
+    "badge",
+    "platter",
+    "line",
+    "arrow",
+    "polyline",
+    "pen",
+    "circle",
+    "rect",
+];
+
+#[must_use]
+pub fn is_supported_annotation_kind(kind: &str) -> bool {
+    SUPPORTED_ANNOTATION_KINDS.contains(&kind)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScreenAnnotation {
     pub id: String,
@@ -627,6 +646,14 @@ pub struct ScreenAnnotation {
     pub items: Vec<ChecklistItem>,
     pub tone: Option<String>,
     pub size: Option<String>,
+    pub x2: Option<f64>,
+    pub y2: Option<f64>,
+    pub radius: Option<f64>,
+    pub stroke_width: Option<f64>,
+    pub fill: Option<String>,
+    pub color: Option<String>,
+    pub symbol: Option<String>,
+    pub points: Vec<(f64, f64)>,
 }
 
 impl ScreenAnnotation {
@@ -637,19 +664,540 @@ impl ScreenAnnotation {
             .iter()
             .map(|item| json!({"text": item.text, "done": item.done}))
             .collect();
-        json!({
-            "id": self.id,
-            "kind": self.kind,
-            "x": self.x,
-            "y": self.y,
-            "width": self.width,
-            "height": self.height,
-            "text": self.text,
-            "items": items,
-            "tone": self.tone,
-            "size": self.size,
-        })
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".into(), json!(self.id));
+        obj.insert("kind".into(), json!(self.kind));
+        obj.insert("x".into(), json!(self.x));
+        obj.insert("y".into(), json!(self.y));
+        obj.insert("width".into(), json!(self.width));
+        obj.insert("height".into(), json!(self.height));
+        obj.insert("text".into(), json!(self.text));
+        obj.insert("items".into(), Value::Array(items));
+        obj.insert("tone".into(), json!(self.tone));
+        obj.insert("size".into(), json!(self.size));
+        if let Some(x2) = self.x2 {
+            obj.insert("x2".into(), json!(x2));
+        }
+        if let Some(y2) = self.y2 {
+            obj.insert("y2".into(), json!(y2));
+        }
+        if let Some(radius) = self.radius {
+            obj.insert("radius".into(), json!(radius));
+        }
+        if let Some(stroke_width) = self.stroke_width {
+            obj.insert("stroke_width".into(), json!(stroke_width));
+        }
+        if let Some(fill) = self.fill.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("fill".into(), json!(fill));
+        }
+        if let Some(color) = self.color.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("color".into(), json!(color));
+        }
+        if let Some(symbol) = self.symbol.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("symbol".into(), json!(symbol));
+        }
+        if !self.points.is_empty() {
+            let pts: Vec<Value> = self.points.iter().map(|(px, py)| json!([px, py])).collect();
+            obj.insert("points".into(), Value::Array(pts));
+        }
+        Value::Object(obj)
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum InkAction {
+    Upsert(ScreenAnnotation),
+    Erase(String),
+    Clear,
+}
+
+fn parse_ink_coord(raw: &str) -> Option<f64> {
+    let v = raw.trim().parse::<f64>().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    if sim::mutated(sim::Mutation::CorruptInkCoords) {
+        return Some(f64::NAN);
+    }
+    Some(v.clamp(0.0, 1.0))
+}
+
+fn parse_ink_finite(raw: &str, min: f64, max: f64) -> Option<f64> {
+    let v = raw.trim().parse::<f64>().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    if sim::mutated(sim::Mutation::CorruptInkCoords) {
+        return Some(f64::NAN);
+    }
+    Some(v.clamp(min, max))
+}
+
+fn parse_pair(token: &str) -> Option<(f64, f64)> {
+    let mut parts = token.split(',');
+    let x = parse_ink_coord(parts.next()?)?;
+    let y = parse_ink_coord(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((x, y))
+}
+
+fn parse_quad(token: &str) -> Option<(f64, f64, f64, f64)> {
+    let mut parts = token.split(',');
+    let x1 = parse_ink_coord(parts.next()?)?;
+    let y1 = parse_ink_coord(parts.next()?)?;
+    let x2 = parse_ink_coord(parts.next()?)?;
+    let y2 = parse_ink_coord(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((x1, y1, x2, y2))
+}
+
+fn parse_triple(token: &str) -> Option<(f64, f64, f64)> {
+    let mut parts = token.split(',');
+    let cx = parse_ink_coord(parts.next()?)?;
+    let cy = parse_ink_coord(parts.next()?)?;
+    let r = parse_ink_finite(parts.next()?, 0.0, 1.0)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((cx, cy, r))
+}
+
+fn extract_sf_symbol(text: &str) -> Option<String> {
+    let start = text.find("[[sf:")?;
+    let rest = &text[start + 5..];
+    let end = rest.find("]]")?;
+    let sym = rest[..end].trim();
+    (!sym.is_empty()).then(|| sym.to_owned())
+}
+
+#[must_use]
+pub fn parse_ink_commands(script: &str) -> Vec<InkAction> {
+    if sim::mutated(sim::Mutation::DropInkPrimitives) {
+        return Vec::new();
+    }
+    let mut actions = Vec::new();
+    let mut auto_seq: u64 = 0;
+    for raw_line in script.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut head_iter = line.split_whitespace();
+        let Some(cmd_raw) = head_iter.next() else {
+            continue;
+        };
+        let cmd = cmd_raw.to_ascii_lowercase();
+        match cmd.as_str() {
+            "clear" => {
+                actions.push(InkAction::Clear);
+            }
+            "erase" => {
+                if let Some(id) = head_iter.next().filter(|s| !s.is_empty()) {
+                    actions.push(InkAction::Erase(id.to_owned()));
+                }
+            }
+            "platter" => {
+                let Some(coords) = head_iter.next().and_then(parse_quad) else {
+                    continue;
+                };
+                let rest: Vec<&str> = head_iter.collect();
+                let mut fill = None;
+                let mut radius = None;
+                let mut id = None;
+                let mut idx = 0;
+                let mut bad = false;
+                while idx < rest.len() {
+                    match rest[idx].to_ascii_lowercase().as_str() {
+                        "tint" | "fill" => {
+                            if let Some(v) = rest.get(idx + 1) {
+                                fill = Some((*v).to_owned());
+                                idx += 2;
+                            } else {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        "radius" => {
+                            if let Some(v) = rest.get(idx + 1).and_then(|s| parse_ink_finite(s, 0.0, 512.0)) {
+                                radius = Some(v);
+                                idx += 2;
+                            } else {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        "id" => {
+                            if let Some(v) = rest.get(idx + 1) {
+                                id = Some((*v).to_owned());
+                                idx += 2;
+                            } else {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        _ => {
+                            idx += 1;
+                        }
+                    }
+                }
+                if bad {
+                    continue;
+                }
+                auto_seq += 1;
+                let (x1, y1, x2, y2) = coords;
+                actions.push(InkAction::Upsert(ScreenAnnotation {
+                    id: id.unwrap_or_else(|| format!("ink-{auto_seq}")),
+                    kind: "platter".into(),
+                    x: x1,
+                    y: y1,
+                    width: Some((x2 - x1).abs()),
+                    height: Some((y2 - y1).abs()),
+                    x2: Some(x2),
+                    y2: Some(y2),
+                    radius,
+                    fill,
+                    ..ScreenAnnotation::default()
+                }));
+            }
+            "label" => {
+                let after_cmd = line[cmd_raw.len()..].trim_start();
+                let Some((meta, text_part)) = after_cmd.split_once(':') else {
+                    continue;
+                };
+                let text = text_part.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                let mut meta_tokens = meta.split_whitespace();
+                let Some((x, y)) = meta_tokens.next().and_then(parse_pair) else {
+                    continue;
+                };
+                let rest: Vec<&str> = meta_tokens.collect();
+                let mut color = None;
+                let mut size = None;
+                let mut id = None;
+                let mut idx = 0;
+                let mut bad = false;
+                while idx < rest.len() {
+                    match rest[idx].to_ascii_lowercase().as_str() {
+                        "size" => {
+                            if let Some(v) = rest.get(idx + 1) {
+                                if let Ok(n) = v.parse::<f64>()
+                                    && !n.is_finite()
+                                {
+                                    bad = true;
+                                    break;
+                                }
+                                size = Some((*v).to_owned());
+                                idx += 2;
+                            } else {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        "id" => {
+                            if let Some(v) = rest.get(idx + 1) {
+                                id = Some((*v).to_owned());
+                                idx += 2;
+                            } else {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        "color" => {
+                            if let Some(v) = rest.get(idx + 1) {
+                                color = Some((*v).to_owned());
+                                idx += 2;
+                            } else {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        _ => {
+                            if color.is_none() {
+                                color = Some(rest[idx].to_owned());
+                            }
+                            idx += 1;
+                        }
+                    }
+                }
+                if bad {
+                    continue;
+                }
+                auto_seq += 1;
+                let symbol = extract_sf_symbol(text);
+                actions.push(InkAction::Upsert(ScreenAnnotation {
+                    id: id.unwrap_or_else(|| format!("ink-{auto_seq}")),
+                    kind: "text".into(),
+                    x,
+                    y,
+                    text: Some(text.to_owned()),
+                    size,
+                    color,
+                    symbol,
+                    ..ScreenAnnotation::default()
+                }));
+            }
+            "line" | "arrow" => {
+                let Some((x1, y1, x2, y2)) = head_iter.next().and_then(parse_quad) else {
+                    continue;
+                };
+                let rest: Vec<&str> = head_iter.collect();
+                let mut color = None;
+                let mut stroke_width = None;
+                let mut id = None;
+                let mut idx = 0;
+                let mut bad = false;
+                while idx < rest.len() {
+                    match rest[idx].to_ascii_lowercase().as_str() {
+                        "width" => {
+                            if let Some(v) = rest.get(idx + 1).and_then(|s| parse_ink_finite(s, 0.5, 64.0)) {
+                                stroke_width = Some(v);
+                                idx += 2;
+                            } else {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        "id" => {
+                            if let Some(v) = rest.get(idx + 1) {
+                                id = Some((*v).to_owned());
+                                idx += 2;
+                            } else {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        _ => {
+                            if color.is_none() {
+                                color = Some(rest[idx].to_owned());
+                            }
+                            idx += 1;
+                        }
+                    }
+                }
+                if bad {
+                    continue;
+                }
+                auto_seq += 1;
+                actions.push(InkAction::Upsert(ScreenAnnotation {
+                    id: id.unwrap_or_else(|| format!("ink-{auto_seq}")),
+                    kind: cmd,
+                    x: x1,
+                    y: y1,
+                    x2: Some(x2),
+                    y2: Some(y2),
+                    stroke_width,
+                    color,
+                    ..ScreenAnnotation::default()
+                }));
+            }
+            "polyline" | "pen" => {
+                let tokens: Vec<&str> = head_iter.collect();
+                let mut points = Vec::new();
+                let mut idx = 0;
+                let mut bad = false;
+                while idx < tokens.len() && tokens[idx].contains(',') {
+                    if let Some(pt) = parse_pair(tokens[idx]) {
+                        points.push(pt);
+                        idx += 1;
+                    } else {
+                        bad = true;
+                        break;
+                    }
+                }
+                if bad || points.len() < 2 {
+                    continue;
+                }
+                let mut color = None;
+                let mut stroke_width = None;
+                let mut id = None;
+                while idx < tokens.len() {
+                    match tokens[idx].to_ascii_lowercase().as_str() {
+                        "width" => {
+                            if let Some(v) = tokens.get(idx + 1).and_then(|s| parse_ink_finite(s, 0.5, 64.0)) {
+                                stroke_width = Some(v);
+                                idx += 2;
+                            } else {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        "id" => {
+                            if let Some(v) = tokens.get(idx + 1) {
+                                id = Some((*v).to_owned());
+                                idx += 2;
+                            } else {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        _ => {
+                            if color.is_none() {
+                                color = Some(tokens[idx].to_owned());
+                            }
+                            idx += 1;
+                        }
+                    }
+                }
+                if bad {
+                    continue;
+                }
+                auto_seq += 1;
+                let (x, y) = points[0];
+                let (x2, y2) = points[points.len() - 1];
+                actions.push(InkAction::Upsert(ScreenAnnotation {
+                    id: id.unwrap_or_else(|| format!("ink-{auto_seq}")),
+                    kind: cmd,
+                    x,
+                    y,
+                    x2: Some(x2),
+                    y2: Some(y2),
+                    stroke_width,
+                    color,
+                    points,
+                    ..ScreenAnnotation::default()
+                }));
+            }
+            "circle" => {
+                let Some((cx, cy, r)) = head_iter.next().and_then(parse_triple) else {
+                    continue;
+                };
+                let rest: Vec<&str> = head_iter.collect();
+                let mut color = None;
+                let mut fill = None;
+                let mut stroke_width = None;
+                let mut id = None;
+                let mut idx = 0;
+                let mut bad = false;
+                while idx < rest.len() {
+                    match rest[idx].to_ascii_lowercase().as_str() {
+                        "fill" => {
+                            if let Some(v) = rest.get(idx + 1) {
+                                fill = Some((*v).to_owned());
+                                idx += 2;
+                            } else {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        "width" => {
+                            if let Some(v) = rest.get(idx + 1).and_then(|s| parse_ink_finite(s, 0.5, 64.0)) {
+                                stroke_width = Some(v);
+                                idx += 2;
+                            } else {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        "id" => {
+                            if let Some(v) = rest.get(idx + 1) {
+                                id = Some((*v).to_owned());
+                                idx += 2;
+                            } else {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        _ => {
+                            if color.is_none() {
+                                color = Some(rest[idx].to_owned());
+                            }
+                            idx += 1;
+                        }
+                    }
+                }
+                if bad {
+                    continue;
+                }
+                auto_seq += 1;
+                actions.push(InkAction::Upsert(ScreenAnnotation {
+                    id: id.unwrap_or_else(|| format!("ink-{auto_seq}")),
+                    kind: "circle".into(),
+                    x: cx,
+                    y: cy,
+                    radius: Some(r),
+                    stroke_width,
+                    fill,
+                    color,
+                    ..ScreenAnnotation::default()
+                }));
+            }
+            "rect" => {
+                let Some((x1, y1, x2, y2)) = head_iter.next().and_then(parse_quad) else {
+                    continue;
+                };
+                let rest: Vec<&str> = head_iter.collect();
+                let mut color = None;
+                let mut fill = None;
+                let mut stroke_width = None;
+                let mut id = None;
+                let mut idx = 0;
+                let mut bad = false;
+                while idx < rest.len() {
+                    match rest[idx].to_ascii_lowercase().as_str() {
+                        "fill" => {
+                            if let Some(v) = rest.get(idx + 1) {
+                                fill = Some((*v).to_owned());
+                                idx += 2;
+                            } else {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        "width" => {
+                            if let Some(v) = rest.get(idx + 1).and_then(|s| parse_ink_finite(s, 0.5, 64.0)) {
+                                stroke_width = Some(v);
+                                idx += 2;
+                            } else {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        "id" => {
+                            if let Some(v) = rest.get(idx + 1) {
+                                id = Some((*v).to_owned());
+                                idx += 2;
+                            } else {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        _ => {
+                            if color.is_none() {
+                                color = Some(rest[idx].to_owned());
+                            }
+                            idx += 1;
+                        }
+                    }
+                }
+                if bad {
+                    continue;
+                }
+                auto_seq += 1;
+                actions.push(InkAction::Upsert(ScreenAnnotation {
+                    id: id.unwrap_or_else(|| format!("ink-{auto_seq}")),
+                    kind: "rect".into(),
+                    x: x1,
+                    y: y1,
+                    width: Some((x2 - x1).abs()),
+                    height: Some((y2 - y1).abs()),
+                    x2: Some(x2),
+                    y2: Some(y2),
+                    stroke_width,
+                    fill,
+                    color,
+                    ..ScreenAnnotation::default()
+                }));
+            }
+            _ => {}
+        }
+    }
+    actions
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

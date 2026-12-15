@@ -237,6 +237,11 @@ const sky = {
   axTree(opts) { return sky.getAXState(opts); },
   annotate(opts) { return callHost("screen_annotate", opts || {}); },
   screen_annotate(opts) { return callHost("screen_annotate", opts || {}); },
+  ink(commands) {
+    const script = Array.isArray(commands) ? commands.join("\n") : String(commands || "");
+    return callHost("screen_annotate", { op: "ink", commands: script });
+  },
+  clearAnnotations() { return callHost("screen_annotate", { op: "clear" }); },
   waitForChange(timeout_ms) {
     return callHost("observe", {
       include_ax: false,

@@ -4,7 +4,10 @@ use crate::{
         self,
         capture::{CaptureHub, CaptureRequest},
     },
-    session::{AstraProfile, ChecklistItem, LiveHud, LiveSnapshot, LiveStep, ScreenAnnotation},
+    session::{
+        AstraProfile, ChecklistItem, InkAction, LiveHud, LiveSnapshot, LiveStep, ScreenAnnotation,
+        parse_ink_commands,
+    },
     stream::{
         ActionFence, BATCH_STEPS_MAX, CachedWindow, ControlGate, DesktopMode, FocusTarget,
         Freshness, InterruptReason, TargetCache, check_deadline, step_line,
@@ -912,6 +915,31 @@ impl DesktopSession {
                     json!({"op": "remove", "id": id}),
                 ))
             }
+            "ink" => {
+                let script = if let Some(s) = args["commands"].as_str() {
+                    s.to_owned()
+                } else if let Some(arr) = args["commands"].as_array() {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    return Err("screen_annotate ink needs commands, so nothing ran.".into());
+                };
+                let actions = parse_ink_commands(&script);
+                let applied = actions.len();
+                for action in actions {
+                    match action {
+                        InkAction::Upsert(ann) => self.hud.upsert_annotation(ann, now_ms),
+                        InkAction::Erase(id) => self.hud.remove_annotation(&id, now_ms),
+                        InkAction::Clear => self.hud.clear_annotations(now_ms),
+                    }
+                }
+                Ok(done(
+                    format!("Applied {applied} ink commands."),
+                    json!({"op": "ink", "applied": applied}),
+                ))
+            }
             "upsert" => {
                 let id = args["id"]
                     .as_str()
@@ -919,10 +947,24 @@ impl DesktopSession {
                     .unwrap_or("primary")
                     .to_owned();
                 let kind = args["kind"].as_str().unwrap_or("text").to_owned();
-                let x = args["x"].as_f64().unwrap_or(0.08).clamp(0.0, 1.0);
-                let y = args["y"].as_f64().unwrap_or(0.22).clamp(0.0, 1.0);
-                let width = args["width"].as_f64().map(|v| v.clamp(0.01, 1.0));
-                let height = args["height"].as_f64().map(|v| v.clamp(0.01, 1.0));
+                let x = args["x"]
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.08)
+                    .clamp(0.0, 1.0);
+                let y = args["y"]
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.22)
+                    .clamp(0.0, 1.0);
+                let width = args["width"]
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.01, 1.0));
+                let height = args["height"]
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.01, 1.0));
                 let text = args["text"].as_str().map(str::to_owned);
                 let items = args["items"]
                     .as_array()
@@ -943,6 +985,38 @@ impl DesktopSession {
                     .unwrap_or_default();
                 let tone = args["tone"].as_str().map(str::to_owned);
                 let size = args["size"].as_str().map(str::to_owned);
+                let x2 = args["x2"]
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 1.0));
+                let y2 = args["y2"]
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 1.0));
+                let radius = args["radius"]
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 512.0));
+                let stroke_width = args["stroke_width"]
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.5, 64.0));
+                let fill = args["fill"].as_str().map(str::to_owned);
+                let color = args["color"].as_str().map(str::to_owned);
+                let symbol = args["symbol"].as_str().map(str::to_owned);
+                let points = args["points"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|pt| {
+                                let pair = pt.as_array()?;
+                                let px = pair.first()?.as_f64().filter(|v| v.is_finite())?;
+                                let py = pair.get(1)?.as_f64().filter(|v| v.is_finite())?;
+                                Some((px.clamp(0.0, 1.0), py.clamp(0.0, 1.0)))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
                 let annotation = ScreenAnnotation {
                     id: id.clone(),
                     kind,
@@ -954,6 +1028,14 @@ impl DesktopSession {
                     items,
                     tone,
                     size,
+                    x2,
+                    y2,
+                    radius,
+                    stroke_width,
+                    fill,
+                    color,
+                    symbol,
+                    points,
                 };
                 self.hud.upsert_annotation(annotation, now_ms);
                 Ok(done(
@@ -1402,7 +1484,7 @@ fn tools() -> Value {
         tool("paste", "Write text to clipboard and paste via Cmd+V with fused fresh frame capture.", fused(json!({"pid": integer, "text": string}), &["pid", "text"])),
         tool("scroll", "Scroll window coordinates by pixels or pages with fused fresh frame capture.", fused(json!({"pid": integer, "x": number, "y": number, "direction": direction, "by": {"type": "string", "enum": ["page", "pixel"]}, "amount": number}), &["pid", "direction"])),
         tool("run_steps", "Execute a bounded local batch of desktop actions with per-step interrupt checks and no replay.", obj(json!({"pid": integer, "steps": {"type": "array", "items": {"type": "object", "properties": {"tool": string, "args": {"type": "object"}}, "required": ["tool"]}}}), &["steps"])),
-        tool("screen_annotate", "Draw or update transparent click-through text, checklists, highlights, or status text directly on screen.", obj(json!({"op": {"type": "string", "enum": ["upsert", "remove", "clear", "set_status"]}, "id": string, "kind": {"type": "string", "enum": ["text", "checklist", "highlight", "badge"]}, "x": number, "y": number, "width": number, "height": number, "text": string, "pill_label": string, "tone": {"type": "string", "enum": ["neutral", "accent", "success", "warning", "danger"]}, "size": {"type": "string", "enum": ["sm", "md", "lg"]}, "items": {"type": "array", "items": {"type": "object", "properties": {"text": string, "done": boolean}, "required": ["text"]}}}), &[])),
+        tool("screen_annotate", "Draw or update transparent click-through text, checklists, highlights, vector ink primitives, or status text directly on screen.", obj(json!({"op": {"type": "string", "enum": ["upsert", "remove", "clear", "set_status", "ink"]}, "commands": string, "id": string, "kind": {"type": "string", "enum": ["text", "checklist", "highlight", "badge", "platter", "line", "arrow", "polyline", "pen", "circle", "rect"]}, "x": number, "y": number, "x2": number, "y2": number, "width": number, "height": number, "radius": number, "stroke_width": number, "fill": string, "color": string, "symbol": string, "points": {"type": "array", "items": {"type": "array", "items": number}}, "text": string, "pill_label": string, "tone": {"type": "string", "enum": ["neutral", "accent", "success", "warning", "danger"]}, "size": {"type": "string", "enum": ["sm", "md", "lg"]}, "items": {"type": "array", "items": {"type": "object", "properties": {"text": string, "done": boolean}, "required": ["text"]}}}), &[])),
         tool("interrupt", "Interrupt active and queued desktop actions immediately (zero replay).", obj(json!({"reason": string}), &[])),
         tool("resume", "Clear interrupt state so desktop actions can continue.", obj(json!({}), &[])),
         tool("turn_ended", "Release per-thread desktop leases and clear active HUD overlay state.", obj(json!({"session_id": string, "turn_id": string}), &[])),

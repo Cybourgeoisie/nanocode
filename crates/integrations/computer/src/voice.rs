@@ -20,6 +20,11 @@ pub const CHATGPT_REALTIME_CALLS_URL: &str =
     "https://chatgpt.com/backend-api/realtime/calls?intent=quicksilver&architecture=avas";
 pub const CHATGPT_LIVE_SIDEBAND_BASE: &str = "wss://chatgpt.com/backend-api/live";
 pub const OPENAI_REALTIME_WS: &str = "wss://api.openai.com/v1/realtime?model=gpt-realtime-1.5";
+pub const OPENAI_REALTIME_CALLS_URL: &str = "https://api.openai.com/v1/realtime/calls";
+pub const WEBRTC_INPUT_FRAME_SAMPLES: usize = 480;
+pub const SIDEBAND_RECONNECT_BASE_MS: u64 = 200;
+pub const SIDEBAND_RECONNECT_MAX_MS: u64 = 5_000;
+pub const WEBRTC_MAX_QUEUED_FRAMES: usize = 64;
 
 #[must_use]
 pub const fn default_voice_url(codex_chatgpt: bool) -> &'static str {
@@ -839,6 +844,238 @@ impl PersistentWsPool {
     #[must_use]
     pub fn stats(&self) -> WsPoolStats {
         self.state.read(|state| *state)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallState {
+    Idle,
+    OfferCreated,
+    CallAccepted {
+        call_id: String,
+        answer_sdp: String,
+        sideband_url: String,
+    },
+    SidebandConnected {
+        call_id: String,
+    },
+    Reconnecting {
+        call_id: String,
+        attempt: u32,
+        backoff_ms: u64,
+    },
+    Closed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallHttpSpec {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Value,
+}
+
+#[derive(Clone, Debug)]
+struct RealtimeCallInner {
+    codex_chatgpt: bool,
+    config: VoiceConfig,
+    state: CallState,
+    reconnect_attempt: u32,
+    pcm_queue: std::collections::VecDeque<Vec<i16>>,
+}
+
+pub struct RealtimeCallSession {
+    inner: Atom<RealtimeCallInner>,
+}
+
+impl RealtimeCallSession {
+    #[must_use]
+    pub fn new(codex_chatgpt: bool, config: VoiceConfig) -> Self {
+        Self {
+            inner: Atom::new(RealtimeCallInner {
+                codex_chatgpt,
+                config,
+                state: CallState::Idle,
+                reconnect_attempt: 0,
+                pcm_queue: std::collections::VecDeque::new(),
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn state(&self) -> CallState {
+        self.inner.read(|inner| inner.state.clone())
+    }
+
+    pub fn build_call_http_spec(
+        &self,
+        bearer: &str,
+        account_id: Option<&str>,
+        session_id: &str,
+        sdp_offer: &str,
+        initial_items: &[Value],
+    ) -> Result<CallHttpSpec, String> {
+        let (codex_chatgpt, config) = self
+            .inner
+            .read(|inner| (inner.codex_chatgpt, inner.config.clone()));
+        if !config.enabled {
+            return Err("Realtime WebRTC call disabled in headless mode.".into());
+        }
+        if bearer.trim().is_empty() {
+            return Err("Realtime WebRTC call requires non-empty bearer token.".into());
+        }
+        if sdp_offer.trim().is_empty() {
+            return Err("Realtime WebRTC call requires non-empty SDP offer.".into());
+        }
+        let voice_pipe = VoicePipe::new(config);
+        let body = voice_pipe
+            .chatgpt_call_request(sdp_offer, initial_items)
+            .ok_or_else(|| "Failed to build realtime call request body.".to_owned())?;
+        let url = if sim::mutated(sim::Mutation::BreakWebRtcCallFlow) {
+            "https://invalid.local/broken".to_owned()
+        } else if codex_chatgpt {
+            CHATGPT_REALTIME_CALLS_URL.to_owned()
+        } else {
+            OPENAI_REALTIME_CALLS_URL.to_owned()
+        };
+        let mut headers = vec![
+            ("Authorization".into(), format!("Bearer {}", bearer.trim())),
+            ("Content-Type".into(), "application/json".into()),
+        ];
+        if codex_chatgpt {
+            headers.push((
+                "OpenAI-Alpha".into(),
+                chatgpt_realtime_alpha_header().to_owned(),
+            ));
+            headers.push(("X-OpenAI-Session-Id".into(), session_id.to_owned()));
+            headers.push((
+                "X-OpenAI-Attestation".into(),
+                ATTESTATION_UNAVAILABLE.to_owned(),
+            ));
+            if let Some(acct) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+                headers.push(("ChatGPT-Account-Id".into(), acct.to_owned()));
+            }
+        }
+        if !sim::mutated(sim::Mutation::BreakWebRtcCallFlow) {
+            self.inner.update(|inner| {
+                inner.state = CallState::OfferCreated;
+                inner.reconnect_attempt = 0;
+            });
+        }
+        Ok(CallHttpSpec { url, headers, body })
+    }
+
+    pub fn on_call_response(
+        &self,
+        status: u16,
+        location: Option<&str>,
+        answer_sdp: &str,
+    ) -> Result<CallState, String> {
+        if sim::mutated(sim::Mutation::BreakWebRtcCallFlow) {
+            return Err("Broken WebRTC call response transition.".into());
+        }
+        self.inner.update(|inner| {
+            if inner.state != CallState::OfferCreated {
+                return Err("Cannot process call response before OfferCreated.".into());
+            }
+            if !(200..300).contains(&status) {
+                return Err(format!("Realtime call rejected with HTTP status {status}."));
+            }
+            if answer_sdp.trim().is_empty() {
+                return Err("Realtime call response missing answer SDP.".into());
+            }
+            let loc = location
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Realtime call response missing Location header.".to_owned())?;
+            let call_id = parse_call_id_from_location(loc)
+                .ok_or_else(|| format!("Invalid call_id in Location header {loc:?}."))?;
+            let sideband_url = if inner.codex_chatgpt {
+                chatgpt_live_sideband_url(&call_id)
+            } else {
+                format!("{OPENAI_REALTIME_WS}&call_id={call_id}")
+            };
+            let next = CallState::CallAccepted {
+                call_id,
+                answer_sdp: answer_sdp.to_owned(),
+                sideband_url,
+            };
+            inner.state = next.clone();
+            Ok(next)
+        })
+    }
+
+    pub fn mark_sideband_connected(&self) -> Result<CallState, String> {
+        self.inner.update(|inner| {
+            let call_id = match &inner.state {
+                CallState::CallAccepted { call_id, .. }
+                | CallState::Reconnecting { call_id, .. }
+                | CallState::SidebandConnected { call_id } => call_id.clone(),
+                _ => {
+                    return Err("Cannot mark sideband connected before call is accepted.".into());
+                }
+            };
+            inner.reconnect_attempt = 0;
+            let next = CallState::SidebandConnected { call_id };
+            inner.state = next.clone();
+            Ok(next)
+        })
+    }
+
+    #[must_use]
+    pub fn on_sideband_disconnected(&self) -> u64 {
+        self.inner.update(|inner| {
+            let shift = inner.reconnect_attempt.min(20);
+            let raw = SIDEBAND_RECONNECT_BASE_MS.saturating_mul(1u64 << shift);
+            let backoff_ms = if sim::mutated(sim::Mutation::UnboundedSidebandBackoff) {
+                raw
+            } else {
+                raw.min(SIDEBAND_RECONNECT_MAX_MS)
+            };
+            inner.reconnect_attempt = inner.reconnect_attempt.saturating_add(1);
+            let call_id = match &inner.state {
+                CallState::CallAccepted { call_id, .. }
+                | CallState::SidebandConnected { call_id }
+                | CallState::Reconnecting { call_id, .. } => call_id.clone(),
+                _ => String::new(),
+            };
+            inner.state = CallState::Reconnecting {
+                call_id,
+                attempt: inner.reconnect_attempt,
+                backoff_ms,
+            };
+            backoff_ms
+        })
+    }
+
+    pub fn close(&self) {
+        self.inner.update(|inner| {
+            inner.state = CallState::Closed;
+            inner.pcm_queue.clear();
+        });
+    }
+
+    pub fn queue_pcm_frame(&self, samples: &[i16]) -> Result<usize, String> {
+        self.inner.update(|inner| {
+            if !inner.config.enabled {
+                return Err("Headless mode rejects WebRTC PCM frames.".into());
+            }
+            if !inner.config.audio_consent {
+                return Err("Audio consent required to queue WebRTC PCM frames.".into());
+            }
+            if samples.len() != WEBRTC_INPUT_FRAME_SAMPLES {
+                return Err(format!(
+                    "Expected {WEBRTC_INPUT_FRAME_SAMPLES}-sample 20ms PCM frame, got {}.",
+                    samples.len()
+                ));
+            }
+            if inner.pcm_queue.len() >= WEBRTC_MAX_QUEUED_FRAMES
+                && !sim::mutated(sim::Mutation::UnboundedAudioFrameQueue)
+            {
+                inner.pcm_queue.pop_front();
+            }
+            inner.pcm_queue.push_back(samples.to_vec());
+            Ok(inner.pcm_queue.len())
+        })
     }
 }
 
