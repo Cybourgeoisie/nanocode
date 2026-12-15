@@ -851,16 +851,128 @@ pub struct LiveStep<'a> {
     pub cursor: Option<(f64, f64)>,
     pub updated_ms: u64,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WireTurnEvent {
     TextDelta {
         phase: crate::voice::BemPhase,
         text: String,
     },
+    StreamedStatement {
+        call_id: String,
+        tool_name: String,
+        statement: String,
+    },
     FunctionCall(Value),
     Completed(Value),
     Failed(u16, Value),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StreamingStatementParser {
+    buf: String,
+    depth: usize,
+    in_quote: Option<char>,
+    escaped: bool,
+    in_line_comment: bool,
+    in_block_comment: bool,
+    prev_char: Option<char>,
+}
+
+impl StreamingStatementParser {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_delta(&mut self, delta: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if sim::mutated(sim::Mutation::BreakStatementStreaming) {
+            self.buf.push_str(delta);
+            return out;
+        }
+        for ch in delta.chars() {
+            if self.in_line_comment {
+                self.buf.push(ch);
+                if ch == '\n' {
+                    self.in_line_comment = false;
+                }
+                self.prev_char = Some(ch);
+                continue;
+            }
+            if self.in_block_comment {
+                self.buf.push(ch);
+                if self.prev_char == Some('*') && ch == '/' {
+                    self.in_block_comment = false;
+                }
+                self.prev_char = Some(ch);
+                continue;
+            }
+            if let Some(q) = self.in_quote {
+                self.buf.push(ch);
+                if self.escaped {
+                    self.escaped = false;
+                } else if ch == '\\' {
+                    self.escaped = true;
+                } else if ch == q {
+                    self.in_quote = None;
+                }
+                self.prev_char = Some(ch);
+                continue;
+            }
+            if self.prev_char == Some('/') && ch == '/' {
+                self.buf.push(ch);
+                self.in_line_comment = true;
+                self.prev_char = Some(ch);
+                continue;
+            }
+            if self.prev_char == Some('/') && ch == '*' {
+                self.buf.push(ch);
+                self.in_block_comment = true;
+                self.prev_char = Some(ch);
+                continue;
+            }
+            match ch {
+                '\'' | '"' | '\u{60}' => {
+                    self.in_quote = Some(ch);
+                    self.buf.push(ch);
+                }
+                '(' | '{' | '[' => {
+                    self.depth += 1;
+                    self.buf.push(ch);
+                }
+                ')' | '}' | ']' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    self.buf.push(ch);
+                }
+                ';' | '\n' if self.depth == 0 => {
+                    let trimmed = self.buf.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with("//") {
+                        out.push(trimmed.to_owned());
+                    }
+                    self.buf.clear();
+                }
+                _ => self.buf.push(ch),
+            }
+            self.prev_char = Some(ch);
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        let trimmed = self.buf.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+        self.buf.clear();
+        self.depth = 0;
+        self.in_quote = None;
+        self.escaped = false;
+        self.in_line_comment = false;
+        self.in_block_comment = false;
+        self.prev_char = None;
+        out
+    }
 }
 
 pub struct AstraWireSession {
@@ -868,11 +980,17 @@ pub struct AstraWireSession {
     codex_chatgpt: bool,
     session_id: String,
     instructions: String,
+    developer_prompt: Option<String>,
     tools_schema: Value,
+    use_priority_tier: bool,
     turn_state: Option<String>,
     previous_response_id: Option<String>,
     turn_index: u64,
     dispatched_call_ids: Vec<String>,
+    active_custom_call_id: Option<String>,
+    active_custom_call_name: Option<String>,
+    active_custom_streamed_count: usize,
+    stmt_parser: StreamingStatementParser,
     bem: crate::voice::BemChannelParser,
 }
 
@@ -885,18 +1003,53 @@ impl AstraWireSession {
         instructions: String,
         tools_schema: Value,
     ) -> Self {
+        Self::with_developer_prompt(
+            profile,
+            codex_chatgpt,
+            session_id,
+            instructions,
+            None,
+            tools_schema,
+        )
+    }
+
+    #[must_use]
+    pub fn with_developer_prompt(
+        profile: AstraProfile,
+        codex_chatgpt: bool,
+        session_id: String,
+        instructions: String,
+        developer_prompt: Option<String>,
+        tools_schema: Value,
+    ) -> Self {
+        let use_priority_tier = profile.service_tier == "priority";
         Self {
             profile,
             codex_chatgpt,
             session_id,
             instructions,
+            developer_prompt,
             tools_schema,
+            use_priority_tier,
             turn_state: None,
             previous_response_id: None,
             turn_index: 0,
             dispatched_call_ids: Vec::new(),
+            active_custom_call_id: None,
+            active_custom_call_name: None,
+            active_custom_streamed_count: 0,
+            stmt_parser: StreamingStatementParser::new(),
             bem: crate::voice::BemChannelParser::new(),
         }
+    }
+
+    pub fn disable_priority_tier(&mut self) {
+        self.use_priority_tier = false;
+    }
+
+    #[must_use]
+    pub const fn priority_tier_enabled(&self) -> bool {
+        self.use_priority_tier
     }
 
     pub fn record_upgrade_turn_state(&mut self, header: Option<&str>) {
@@ -935,7 +1088,17 @@ impl AstraWireSession {
         if !self.profile.websocket_warmup || sim::mutated(sim::Mutation::SkipWsPrewarm) {
             return None;
         }
-        let mut body = self.base_request(json!([]), false);
+        let prewarm_input = if let Some(dev) = &self.developer_prompt
+            && !sim::mutated(sim::Mutation::SkipDeveloperPrewarm)
+        {
+            json!([{
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": dev }]
+            }])
+        } else {
+            json!([])
+        };
+        let mut body = self.base_request(prewarm_input, false);
         body["type"] = "response.create".into();
         body["generate"] = false.into();
         Some(body)
@@ -959,38 +1122,61 @@ impl AstraWireSession {
         } else {
             self.profile.thinking.as_str()
         };
+        let mut reasoning = json!({"effort": effort});
+        if sim::mutated(sim::Mutation::InvalidReasoningSummary) {
+            reasoning["summary"] = "none".into();
+        }
+        let effective_instructions = if sim::mutated(sim::Mutation::SkipDeveloperPrewarm)
+            && let Some(dev) = &self.developer_prompt
+        {
+            dev.as_str()
+        } else {
+            self.instructions.as_str()
+        };
+        let tools_val = if sim::mutated(sim::Mutation::BreakCustomToolMode) {
+            json!([{
+                "type": "function",
+                "name": "cua_repl",
+                "parameters": {"type": "object", "properties": {"code": {"type": "string"}}}
+            }])
+        } else {
+            self.tools_schema.clone()
+        };
         if self.codex_chatgpt {
             let mut body = json!({
                 "model": self.profile.model,
-                "instructions": self.instructions,
+                "instructions": effective_instructions,
                 "input": input_items,
-                "tools": self.tools_schema,
+                "tools": tools_val,
                 "tool_choice": "auto",
                 "parallel_tool_calls": true,
-                "reasoning": {"effort": effort},
+                "reasoning": reasoning,
                 "store": false,
                 "prompt_cache_key": self.session_id,
                 "client_metadata": {
                     "x-codex-responses-lite": if self.profile.responses_lite { "true" } else { "false" }
                 }
             });
-            if sim::mutated(sim::Mutation::SendPriorityTierOnChatGpt) {
+            if self.use_priority_tier && !sim::mutated(sim::Mutation::DropPriorityTier) {
                 body["service_tier"] = "priority".into();
             }
             body
         } else {
-            json!({
+            let mut body = json!({
                 "model": self.profile.model,
-                "instructions": self.instructions,
+                "instructions": effective_instructions,
                 "input": input_items,
-                "tools": self.tools_schema,
+                "tools": tools_val,
                 "tool_choice": "auto",
                 "parallel_tool_calls": true,
-                "reasoning": {"effort": effort},
-                "service_tier": self.profile.service_tier,
+                "reasoning": reasoning,
                 "prompt_cache_key": self.session_id,
                 "prompt_cache_retention": "in-memory"
-            })
+            });
+            if self.use_priority_tier && !sim::mutated(sim::Mutation::DropPriorityTier) {
+                body["service_tier"] = self.profile.service_tier.clone().into();
+            }
+            body
         }
     }
 
@@ -1012,8 +1198,23 @@ impl AstraWireSession {
         crate::stream::hash_bytes(raw.as_bytes())
     }
 
+    #[must_use]
+    pub fn tool_output_item(call_item: &Value, call_id: &str, output: String) -> Value {
+        let is_custom = call_item["type"] == "custom_tool_call"
+            && !sim::mutated(sim::Mutation::BreakCustomToolMode);
+        json!({
+            "type": if is_custom { "custom_tool_call_output" } else { "function_call_output" },
+            "call_id": call_id,
+            "output": output,
+        })
+    }
+
     pub fn begin_turn(&mut self) {
         self.dispatched_call_ids.clear();
+        self.active_custom_call_id = None;
+        self.active_custom_call_name = None;
+        self.active_custom_streamed_count = 0;
+        self.stmt_parser = StreamingStatementParser::new();
         self.bem = crate::voice::BemChannelParser::new();
     }
 
@@ -1027,8 +1228,67 @@ impl AstraWireSession {
                     }
                 }
             }
+            Some("response.output_item.added") => {
+                if event["item"]["type"] == "custom_tool_call" {
+                    let cid = event["item"]["call_id"]
+                        .as_str()
+                        .unwrap_or("call")
+                        .to_owned();
+                    let name = event["item"]["name"]
+                        .as_str()
+                        .unwrap_or("cua_repl")
+                        .to_owned();
+                    self.active_custom_call_id = Some(cid);
+                    self.active_custom_call_name = Some(name);
+                    self.active_custom_streamed_count = 0;
+                    self.stmt_parser = StreamingStatementParser::new();
+                }
+            }
+            Some("response.custom_tool_call_input.delta") => {
+                if let Some(delta) = event["delta"].as_str() {
+                    let cid = self
+                        .active_custom_call_id
+                        .clone()
+                        .unwrap_or_else(|| "call".to_owned());
+                    let name = self
+                        .active_custom_call_name
+                        .clone()
+                        .unwrap_or_else(|| "cua_repl".to_owned());
+                    for statement in self.stmt_parser.push_delta(delta) {
+                        self.active_custom_streamed_count += 1;
+                        out.push(WireTurnEvent::StreamedStatement {
+                            call_id: cid.clone(),
+                            tool_name: name.clone(),
+                            statement,
+                        });
+                    }
+                }
+            }
             Some("response.output_item.done") => {
-                if event["item"]["type"] == "function_call" {
+                let it = event["item"]["type"].as_str();
+                if matches!(it, Some("function_call" | "custom_tool_call")) {
+                    if it == Some("custom_tool_call") {
+                        let cid = event["item"]["call_id"]
+                            .as_str()
+                            .or(self.active_custom_call_id.as_deref())
+                            .unwrap_or("call")
+                            .to_owned();
+                        let name = event["item"]["name"]
+                            .as_str()
+                            .or(self.active_custom_call_name.as_deref())
+                            .unwrap_or("cua_repl")
+                            .to_owned();
+                        for statement in self.stmt_parser.finish() {
+                            self.active_custom_streamed_count += 1;
+                            out.push(WireTurnEvent::StreamedStatement {
+                                call_id: cid.clone(),
+                                tool_name: name.clone(),
+                                statement,
+                            });
+                        }
+                        self.active_custom_call_id = None;
+                        self.active_custom_call_name = None;
+                    }
                     let cid = event["item"]["call_id"]
                         .as_str()
                         .unwrap_or_default()
@@ -1039,7 +1299,13 @@ impl AstraWireSession {
                         if !cid.is_empty() {
                             self.dispatched_call_ids.push(cid);
                         }
-                        out.push(WireTurnEvent::FunctionCall(event["item"].clone()));
+                        let mut item = event["item"].clone();
+                        if it == Some("custom_tool_call") && self.active_custom_streamed_count > 0 {
+                            item["streamed_statements"] =
+                                (self.active_custom_streamed_count as u64).into();
+                        }
+                        self.active_custom_streamed_count = 0;
+                        out.push(WireTurnEvent::FunctionCall(item));
                     }
                 }
             }
@@ -1053,7 +1319,10 @@ impl AstraWireSession {
                 }
                 if let Some(items) = resp["output"].as_array() {
                     for item in items {
-                        if item["type"] != "function_call" {
+                        if !matches!(
+                            item["type"].as_str(),
+                            Some("function_call" | "custom_tool_call")
+                        ) {
                             continue;
                         }
                         let cid = item["call_id"].as_str().unwrap_or_default();
@@ -1084,7 +1353,10 @@ impl AstraWireSession {
                 }
                 if let Some(items) = event["output"].as_array() {
                     for item in items {
-                        if item["type"] == "function_call" {
+                        if matches!(
+                            item["type"].as_str(),
+                            Some("function_call" | "custom_tool_call")
+                        ) {
                             let cid = item["call_id"].as_str().unwrap_or_default();
                             let already = !cid.is_empty()
                                 && self.dispatched_call_ids.iter().any(|seen| seen == cid);
@@ -1133,4 +1405,3 @@ impl ClipboardGuard {
         }
     }
 }
-

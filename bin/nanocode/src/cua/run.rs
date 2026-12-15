@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
 
 use nanocode_computer::{
     session::{
@@ -10,7 +10,8 @@ use nanocode_computer::{
         SteerEvent, SteerQueue, hash_bytes, summarize_latencies,
     },
     voice::{
-        PersistentWsPool, TransportMode, VoiceAction, VoiceConfig, VoicePipe, default_voice_url,
+        ATTESTATION_UNAVAILABLE, PersistentWsPool, TransportMode, VoiceAction, VoiceConfig,
+        VoicePipe, chatgpt_realtime_alpha_header, default_voice_url,
     },
 };
 use nanocode_executor::process::{Child, ChildStdin, ChildStdout, Command};
@@ -155,7 +156,75 @@ type WsConn = WebSocketStream<nanocode_websocket::MaybeTlsStream<nanocode_execut
 
 const CODEX_RESPONSES_WS: &str = "wss://chatgpt.com/backend-api/codex/responses";
 const RESPONSES_WS_BETA: &str = "responses_websockets=2026-02-06";
-const SKYDIVE_INSTRUCTIONS: &str = "You are a high-speed macOS computer-use agent driving the target window over 60fps ScreenCaptureKit with a tiny top-center Pyramid COS pill and a transparent on-screen annotation canvas. All click (x, y) coordinates are in the screenshot's exact pixel dimensions (width x height reported in the prompt). For any multi-step sequence of visible targets, batch ALL steps into ONE persistent js tool call using await sky.click(x, y), await sky.typeText(text), await sky.paste(text), await sky.pressKey(key, modifiers), await sky.setValue(element_index, value), await sky.observe({ include_ax: true }), and await sky.annotate({...}) so the whole workflow finishes in 1-2 turns! Use screen_annotate (or sky.annotate inside js) with normalized 0..1 screen coordinates whenever helpful or requested to write live checklists, labels, highlights, and compact pill_label status directly on screen. Call done as soon as the final screenshot visibly verifies completion.";
+const SKYDIVE_SHORT_INSTRUCTIONS: &str = "You are a high-speed macOS computer-use agent operating through the persistent freeform cua_repl JavaScript runtime.";
+
+const CUA_REPL_DEVELOPER_PROMPT: &str = r#"## Computer Use (cua_repl)
+
+Control the target native macOS app through the single persistent freeform cua_repl JavaScript tool. State persists across calls. The target window is already bound as app (and sky / await cua.getApp()).
+
+### API Surface
+
+type Vec2 = [x: number, y: number];
+type Direction = "up" | "down" | "left" | "right" | "u" | "d" | "l" | "r";
+type MouseButton = "left" | "right" | "middle" | "l" | "r" | "m";
+type StateOptions = { emit?: boolean; disableDiffing?: boolean };
+type ClickOptions = { mouseButton?: MouseButton; clickCount?: number; durationMs?: number; modifiers?: string[] };
+type PressKeyOptions = { durationMs?: number };
+type AnnotateOp = {
+  op?: "upsert" | "remove" | "clear" | "set_status";
+  id?: string;
+  kind?: "text" | "checklist" | "highlight" | "badge";
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  text?: string;
+  pill_label?: string;
+  tone?: "neutral" | "accent" | "success" | "warning" | "danger";
+  size?: "sm" | "md" | "lg";
+  items?: Array<{ text: string; done?: boolean }>;
+};
+
+declare const app: {
+  getAXState(options?: StateOptions): Promise<string>;
+  getScreenshot(): Promise<unknown>;
+  getAXStateAndScreenshot(options?: StateOptions): Promise<{ state: string; screenshot: unknown }>;
+  click(target: number | Vec2, options?: ClickOptions): Promise<void>;
+  click(x: number, y: number, options?: ClickOptions): Promise<void>;
+  drag(from: Vec2, to: Vec2): Promise<void>;
+  scroll(target: number | Vec2, direction: Direction, pages?: number): Promise<void>;
+  setValue(elementIndex: number, value: string): Promise<void>;
+  selectText(elementIndex: number, text: string): Promise<void>;
+  performSecondaryAction(elementIndex: number, action: string): Promise<void>;
+  typeText(text: string): Promise<void>;
+  paste(text: string): Promise<void>;
+  pressKey(key: string, options?: PressKeyOptions): Promise<void>;
+  annotate(opts: AnnotateOp): Promise<void>;
+  sleep(ms: number): Promise<void>;
+};
+
+declare const sky: typeof app;
+declare const cua: {
+  getApp(name?: string): Promise<typeof app>;
+  getState(): Promise<{ apps: unknown; ax: string }>;
+  listApps(): Promise<unknown>;
+  listWindows(): Promise<unknown>;
+};
+declare const nodeRepl: { write(...args: unknown[]): void };
+declare function done(summary: string): string;
+
+### Workflow for Maximum Speed
+
+1. Batch aggressively and stream top-level statements: put each independent await app.*(...) statement on its own line (or semicolon-separated) inside ONE cua_repl call. The runtime executes complete top-level statements live as tokens stream in, hiding local execution behind model decode latency.
+2. Use local JS loops for dynamic/moving targets: when a UI element moves repeatedly (such as clicking a moving green HIT tile 5 times), write a for loop inside ONE cua_repl call that calls let ax = await app.getAXState({ emit: false, disableDiffing: true }), parses the matching [index] or @(x,y wxh) from the AX text, and calls await app.click(...) in 0 extra model round-trips.
+3. Prefer AX elementIndex actions over pixel guessing: use await app.click(index) (AXPress fast path) and await app.setValue(index, value) whenever an accessibility element is present. Fall back to await app.click([x, y]) + await app.typeText(text) or await app.paste(text) for custom-drawn controls or multiline text. app.paste(text) preserves and restores the user clipboard automatically.
+4. AX diffs by default: after performing a batch of UI actions, end the call with await app.getAXState() (compact +/~/- diff from the previous tree) or await app.getAXStateAndScreenshot() when visual confirmation is needed. Do not insert unnecessary sleep(...) calls; input methods settle automatically.
+5. On-screen Pyramid COS HUD and transparent ink canvas: use await app.annotate(...) with normalized 0..1 screen coordinates to write live checklists (kind: "checklist" with { text, done }), floating labels (kind: "text"), highlights (kind: "highlight"), badges (kind: "badge"), and update the compact top-center Liquid Glass pill via pill_label.
+6. Verify and finish cleanly: once the requested outcome is visibly verified in the returned AX state or screenshot, update any on-screen checklist to done: true and call done("concise verified summary") (or reply concisely without tool calls).
+7. Keyboard chords use pressKey("return"), pressKey("tab"), pressKey("cmd+a"), pressKey("cmd+v"), or pressKey("super+c").
+8. Never invent element indices; always read them from the latest AX snapshot or diff. After any screenshot-only turn, pass { disableDiffing: true } to getAXState() before relying on element indices again.
+9. Keep JS concise with zero explanatory comments so decode time stays minimal and top-level await statements begin executing on macOS immediately.
+"#;
 
 #[derive(Clone)]
 struct ResolvedAuth {
@@ -321,15 +390,21 @@ async fn connect_voice_ws(
         headers.insert("ChatGPT-Account-ID", val);
     }
     headers.insert(
-        "OpenAI-Beta",
-        nanocode_http::types::HeaderValue::from_static("realtime=v1"),
+        "openai-alpha",
+        nanocode_http::types::HeaderValue::from_static(chatgpt_realtime_alpha_header()),
+    );
+    headers.insert(
+        "x-oai-attestation",
+        nanocode_http::types::HeaderValue::from_static(ATTESTATION_UNAVAILABLE),
     );
     headers.insert(
         "originator",
         nanocode_http::types::HeaderValue::from_static("nanocode"),
     );
     if let Ok(val) = nanocode_http::types::HeaderValue::from_str(session_id) {
+        headers.insert("x-session-id", val.clone());
         headers.insert("session-id", val.clone());
+        headers.insert("thread-id", val.clone());
         headers.insert("x-client-request-id", val);
     }
     let (mut sock, _) = connect_async_tls_with_config(request, None, true, connector)
@@ -353,6 +428,12 @@ enum ModelLink {
         pool: PersistentWsPool,
         turn_state: Option<String>,
     },
+}
+
+enum PrewarmOutcome {
+    Ready(String),
+    PriorityRejected,
+    Skipped,
 }
 
 impl ModelLink {
@@ -441,16 +522,16 @@ impl ModelLink {
         })
     }
 
-    async fn prewarm(&mut self, payload: &Value) -> Option<String> {
+    async fn prewarm(&mut self, payload: &Value) -> PrewarmOutcome {
         let Self::WebSocket { socket, .. } = self else {
-            return None;
+            return PrewarmOutcome::Skipped;
         };
         if socket
             .send(Message::Text(payload.to_string().into()))
             .await
             .is_err()
         {
-            return None;
+            return PrewarmOutcome::Skipped;
         }
         while let Ok(Some(Ok(msg))) = nanocode_platform::timeout(
             std::time::Duration::from_secs(6),
@@ -464,20 +545,27 @@ impl ModelLink {
                         continue;
                     };
                     if parsed["type"] == "response.completed" {
-                        return parsed["response"]["id"].as_str().map(str::to_owned);
+                        if let Some(id) = parsed["response"]["id"].as_str() {
+                            return PrewarmOutcome::Ready(id.to_owned());
+                        }
+                        return PrewarmOutcome::Skipped;
                     }
                     if parsed["type"] == "response.failed" || parsed["type"] == "error" {
-                        return None;
+                        let raw = parsed.to_string();
+                        if raw.contains("service_tier") {
+                            return PrewarmOutcome::PriorityRejected;
+                        }
+                        return PrewarmOutcome::Skipped;
                     }
                 }
                 Message::Ping(bytes) => {
                     let _ = socket.send(Message::Pong(bytes)).await;
                 }
-                Message::Close(_) => return None,
+                Message::Close(_) => return PrewarmOutcome::Skipped,
                 _ => {}
             }
         }
-        None
+        PrewarmOutcome::Skipped
     }
 
     async fn start_turn(&mut self, body: &Value, has_frame: bool) -> std::result::Result<(), String> {
@@ -560,8 +648,6 @@ impl ModelLink {
         }
     }
 }
-
-
 
 fn emit_hud_socket(
     path: Option<&std::path::Path>,
@@ -653,192 +739,9 @@ fn emit_hud(event: &HudEvent, as_json: bool, sideband: bool, handoff_id: &str) {
 fn driver_tools_schema() -> Value {
     json!([
         {
-            "type": "function",
-            "name": "js",
-            "description": "Execute async JavaScript in a persistent VM REPL with sky and cua.getApp() helpers (await sky.click(x, y), await sky.click({ element_index }), await sky.typeText(text), await sky.paste(text), await sky.pressKey(key, modifiers), await sky.setValue(element_index, value), await sky.selectText(element_index, text), await sky.performSecondaryAction(element_index, action), await sky.observe({ include_ax: true }), await sky.annotate({...}), await sky.sleep(ms)). Assign to globalThis.x to persist values across calls. Intermediate calls skip screenshots and one fresh screenshot is captured automatically at the end. Prefer this for any multi-step sequence!",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "code": {"type": "string"}
-                },
-                "required": ["code"]
-            }
-        },
-        {
-            "type": "function",
-            "name": "js_reset",
-            "description": "Reset the persistent JS REPL context.",
-            "parameters": {
-                "type": "object",
-                "properties": {}
-            }
-        },
-        {
-            "type": "function",
-            "name": "observe",
-            "description": "Observe the target window with stateful AX tree diffing (returns full AX tree with element_index first, compact +/~/- deltas thereafter) and optional screenshot.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "include_ax": {"type": "boolean"},
-                    "include_screenshot": {"type": "boolean"},
-                    "disable_diff": {"type": "boolean"}
-                }
-            }
-        },
-        {
-            "type": "function",
-            "name": "click",
-            "description": "Click window screenshot coordinates (x, y) or an AX element_index with fused fresh frame capture.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "x": {"type": "number"},
-                    "y": {"type": "number"},
-                    "element_index": {"type": "integer"},
-                    "button": {"type": "string", "enum": ["left", "right", "middle"]},
-                    "count": {"type": "integer"},
-                    "modifiers": {"type": "array", "items": {"type": "string", "enum": ["cmd", "ctrl", "alt", "shift"]}},
-                    "duration_ms": {"type": "number"}
-                }
-            }
-        },
-        {
-            "type": "function",
-            "name": "set_value",
-            "description": "Set the AXValue of a text field/control directly by element_index without typing.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "element_index": {"type": "integer"},
-                    "value": {"type": "string"}
-                },
-                "required": ["element_index", "value"]
-            }
-        },
-        {
-            "type": "function",
-            "name": "select_text",
-            "description": "Select text in an AX text element by element_index.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "element_index": {"type": "integer"},
-                    "text": {"type": "string"}
-                },
-                "required": ["element_index", "text"]
-            }
-        },
-        {
-            "type": "function",
-            "name": "perform_secondary_action",
-            "description": "Invoke a named AX action (e.g. AXShowMenu, AXIncrement, AXConfirm) on element_index.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "element_index": {"type": "integer"},
-                    "action": {"type": "string"}
-                },
-                "required": ["element_index", "action"]
-            }
-        },
-        {
-            "type": "function",
-            "name": "press_key",
-            "description": "Press a key chord with optional hold duration and fused fresh frame capture.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "key": {"type": "string"},
-                    "modifiers": {"type": "array", "items": {"type": "string", "enum": ["cmd", "ctrl", "alt", "shift"]}},
-                    "duration_ms": {"type": "number"}
-                },
-                "required": ["key"]
-            }
-        },
-        {
-            "type": "function",
-            "name": "type_text",
-            "description": "Type text into the focused element with fused fresh frame capture.",
-            "parameters": {
-                "type": "object",
-                "properties": {"text": {"type": "string"}},
-                "required": ["text"]
-            }
-        },
-        {
-            "type": "function",
-            "name": "paste",
-            "description": "Paste text via clipboard (preserving user clipboard) with fused fresh frame capture.",
-            "parameters": {
-                "type": "object",
-                "properties": {"text": {"type": "string"}},
-                "required": ["text"]
-            }
-        },
-        {
-            "type": "function",
-            "name": "run_steps",
-            "description": "Execute a bounded local batch of steps with per-step interrupt checks and no replay.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "steps": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "tool": {"type": "string"},
-                                "args": {"type": "object"}
-                            },
-                            "required": ["tool"]
-                        }
-                    }
-                },
-                "required": ["steps"]
-            }
-        },
-        {
-            "type": "function",
-            "name": "screen_annotate",
-            "description": "Write or update floating click-through text, live checklists (with done checkmarks), highlights, or the top-center pill label directly on the user's screen using normalized 0..1 screen coordinates.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "op": {"type": "string", "enum": ["upsert", "remove", "clear", "set_status"]},
-                    "id": {"type": "string"},
-                    "kind": {"type": "string", "enum": ["text", "checklist", "highlight", "badge"]},
-                    "x": {"type": "number"},
-                    "y": {"type": "number"},
-                    "width": {"type": "number"},
-                    "height": {"type": "number"},
-                    "text": {"type": "string"},
-                    "pill_label": {"type": "string"},
-                    "tone": {"type": "string", "enum": ["neutral", "accent", "success", "warning", "danger"]},
-                    "size": {"type": "string", "enum": ["sm", "md", "lg"]},
-                    "items": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "text": {"type": "string"},
-                                "done": {"type": "boolean"}
-                            },
-                            "required": ["text"]
-                        }
-                    }
-                }
-            }
-        },
-        {
-            "type": "function",
-            "name": "done",
-            "description": "Finish the computer-use task and report the verified outcome.",
-            "parameters": {
-                "type": "object",
-                "properties": {"summary": {"type": "string"}},
-                "required": ["summary"]
-            }
+            "type": "custom",
+            "name": "cua_repl",
+            "description": "Execute raw async JavaScript in the persistent cua_repl runtime (app is pre-bound). Put each await statement on its own line or semicolon-separated for live streaming execution; call done(summary) once verified."
         }
     ])
 }
@@ -1059,6 +962,16 @@ enum DispatchOutcome {
     Interrupted(InterruptReason),
 }
 
+#[derive(Default)]
+struct StreamedCallAccum {
+    logs: Vec<String>,
+    statements_run: usize,
+    tool_calls: usize,
+    driver_ms: u64,
+    latest_frame: Option<Value>,
+    done_summary: Option<String>,
+}
+
 struct DriverReplHost<'a> {
     driver: &'a mut Driver,
     hud_socket: Option<&'a std::path::Path>,
@@ -1108,6 +1021,7 @@ async fn execute_function_call(
     driver_latencies: &mut Vec<u64>,
     steps_done: &mut u64,
     pending_outputs: &mut Vec<Value>,
+    streamed_calls: &mut HashMap<String, StreamedCallAccum>,
 ) -> Result<DispatchOutcome> {
     if let Some(reason) = gate.interrupted() {
         let _ = driver
@@ -1118,39 +1032,130 @@ async fn execute_function_call(
 
     let call_id = item["call_id"].as_str().unwrap_or("call").to_owned();
     let tool = item["name"].as_str().unwrap_or_default();
-    let raw_args = item["arguments"].as_str().unwrap_or("{}");
-    let mut call_args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
 
-    if tool == "done" {
-        let summary = call_args["summary"]
-            .as_str()
-            .unwrap_or("completed")
-            .to_owned();
+    if let Some(mut acc) = streamed_calls.remove(&call_id) {
+        let mut host = DriverReplHost {
+            driver,
+            hud_socket: args.hud_socket.as_deref(),
+            mode: skydive_mode,
+            ws_connections,
+            voice_enabled: voice_pipe.enabled(),
+        };
+        if let Ok(flushed) = js_repl.flush_streamed(pid, gate, &mut host).await {
+            for s in &flushed.steps {
+                if s.ok {
+                    driver_latencies.push(s.elapsed_ms);
+                }
+                acc.driver_ms += s.elapsed_ms;
+                acc.tool_calls += 1;
+            }
+            if !flushed.output_text.is_empty() {
+                acc.logs.push(flushed.output_text);
+            }
+            if let Some(f) = flushed.final_frame_result {
+                acc.latest_frame = Some(f);
+            }
+            if flushed.done_summary.is_some() {
+                acc.done_summary = flushed.done_summary;
+            }
+        }
+        if acc.tool_calls > 0 && acc.latest_frame.is_none() && acc.done_summary.is_none() {
+            if let Ok(obs) = host
+                .dispatch(
+                    "observe",
+                    json!({"pid": pid, "include_screenshot": true, "include_ax": false}),
+                )
+                .await
+            {
+                acc.latest_frame = Some(obs);
+            }
+        }
+        *steps_done += 1;
+        let has_frame = acc.latest_frame.is_some();
+        emit_hud(
+            &HudEvent::ActionDispatched {
+                step: *steps_done,
+                tool: format!("cua_repl:stream({}s/{}c)", acc.statements_run, acc.tool_calls),
+                fused_observe: has_frame,
+                elapsed_ms: acc.driver_ms,
+            },
+            args.json,
+            args.sideband,
+            initial_handoff_id,
+        );
+        if let Some(frame_res) = &acc.latest_frame
+            && let Some((_, changed, lat, src)) =
+                push_frame_from_result(flow, window_id, frame_res, seq_fallback)
+        {
+            if changed {
+                *consecutive_unchanged = 0;
+            } else {
+                *consecutive_unchanged += 1;
+            }
+            emit_hud(
+                &HudEvent::FrameCaptured {
+                    seq: frame_res["structuredContent"]["frame_seq"]
+                        .as_u64()
+                        .unwrap_or(0),
+                    source: src,
+                    changed,
+                    latency_ms: lat,
+                    dropped_superseded: flow.stats().dropped_superseded,
+                },
+                args.json,
+                args.sideband,
+                initial_handoff_id,
+            );
+        }
         emit_hud_socket(
             args.hud_socket.as_deref(),
             driver.live_snapshot().as_ref(),
             skydive_mode,
             ws_connections,
             voice_pipe.enabled(),
-            0,
-            true,
+            acc.driver_ms,
+            acc.done_summary.is_some(),
         );
-        return Ok(DispatchOutcome::Done(summary));
-    }
-
-    if tool == "js_reset" {
-        js_repl.reset();
-        *steps_done += 1;
-        pending_outputs.push(json!({
-            "type": "function_call_output",
-            "call_id": call_id,
-            "output": "JS REPL context reset."
-        }));
+        if let Some(sock) = voice_ws.as_mut() {
+            for ev in voice_pipe.backpipe_events(
+                initial_handoff_id,
+                HandoffChannel::Commentary,
+                &format!(
+                    "step {}: cua_repl streamed {} calls ({}ms)",
+                    *steps_done, acc.tool_calls, acc.driver_ms
+                ),
+            ) {
+                let _ = sock.send(Message::Text(ev.to_string().into())).await;
+            }
+        }
+        if let Some(summary) = acc.done_summary {
+            return Ok(DispatchOutcome::Done(summary));
+        }
+        let output_text = if acc.logs.is_empty() {
+            format!(
+                "[cua_repl streamed statements={} calls={} driver_ms={}]",
+                acc.statements_run, acc.tool_calls, acc.driver_ms
+            )
+        } else {
+            acc.logs.join("\n")
+        };
+        pending_outputs.push(AstraWireSession::tool_output_item(
+            item,
+            &call_id,
+            output_text,
+        ));
         return Ok(DispatchOutcome::Continue);
     }
 
-    if tool == "js" {
-        let code = call_args["code"].as_str().unwrap_or_default().to_owned();
+    let is_custom = item["type"] == "custom_tool_call";
+    if is_custom || tool == "cua_repl" || tool == "js" {
+        let code = if is_custom {
+            item["input"].as_str().unwrap_or_default().to_owned()
+        } else {
+            let raw_args = item["arguments"].as_str().unwrap_or("{}");
+            let parsed: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+            parsed["code"].as_str().unwrap_or_default().to_owned()
+        };
         let act_t0 = Instant::now();
         let mut host = DriverReplHost {
             driver,
@@ -1176,7 +1181,7 @@ async fn execute_function_call(
                 emit_hud(
                     &HudEvent::ActionDispatched {
                         step: *steps_done,
-                        tool: format!("js({})", outcome.steps.len()),
+                        tool: format!("cua_repl({})", outcome.steps.len()),
                         fused_observe: has_frame,
                         elapsed_ms: act_ms,
                     },
@@ -1215,33 +1220,71 @@ async fn execute_function_call(
                     ws_connections,
                     voice_pipe.enabled(),
                     act_ms,
-                    false,
+                    outcome.done_summary.is_some(),
                 );
                 if let Some(sock) = voice_ws.as_mut() {
                     for ev in voice_pipe.backpipe_events(
                         initial_handoff_id,
                         HandoffChannel::Commentary,
-                        &format!("step {}: js({}) ({act_ms}ms)", *steps_done, outcome.steps.len()),
+                        &format!(
+                            "step {}: cua_repl({}) ({act_ms}ms)",
+                            *steps_done,
+                            outcome.steps.len()
+                        ),
                     ) {
                         let _ = sock.send(Message::Text(ev.to_string().into())).await;
                     }
                 }
-                pending_outputs.push(json!({
-                    "type": "function_call_output",
-                    "call_id": call_id,
-                    "output": outcome.output_text
-                }));
+                if let Some(summary) = outcome.done_summary {
+                    return Ok(DispatchOutcome::Done(summary));
+                }
+                pending_outputs.push(AstraWireSession::tool_output_item(
+                    item,
+                    &call_id,
+                    outcome.output_text,
+                ));
                 return Ok(DispatchOutcome::Continue);
             }
             Err(error) => {
-                pending_outputs.push(json!({
-                    "type": "function_call_output",
-                    "call_id": call_id,
-                    "output": format!("js REPL error: {error}")
-                }));
+                pending_outputs.push(AstraWireSession::tool_output_item(
+                    item,
+                    &call_id,
+                    format!("cua_repl error: {error}"),
+                ));
                 return Ok(DispatchOutcome::Continue);
             }
         }
+    }
+
+    let raw_args = item["arguments"].as_str().unwrap_or("{}");
+    let mut call_args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+
+    if tool == "done" {
+        let summary = call_args["summary"]
+            .as_str()
+            .unwrap_or("completed")
+            .to_owned();
+        emit_hud_socket(
+            args.hud_socket.as_deref(),
+            driver.live_snapshot().as_ref(),
+            skydive_mode,
+            ws_connections,
+            voice_pipe.enabled(),
+            0,
+            true,
+        );
+        return Ok(DispatchOutcome::Done(summary));
+    }
+
+    if tool == "js_reset" {
+        js_repl.reset();
+        *steps_done += 1;
+        pending_outputs.push(AstraWireSession::tool_output_item(
+            item,
+            &call_id,
+            "JS REPL context reset.".to_owned(),
+        ));
+        return Ok(DispatchOutcome::Continue);
     }
 
     if let Some(map) = call_args.as_object_mut() {
@@ -1277,11 +1320,7 @@ async fn execute_function_call(
                     initial_handoff_id,
                 );
             }
-            pending_outputs.push(json!({
-                "type": "function_call_output",
-                "call_id": call_id,
-                "output": msg
-            }));
+            pending_outputs.push(AstraWireSession::tool_output_item(item, &call_id, msg));
         }
         Ok(res) => {
             driver_latencies.push(act_ms);
@@ -1335,11 +1374,11 @@ async fn execute_function_call(
                     initial_handoff_id,
                 );
             }
-            pending_outputs.push(json!({
-                "type": "function_call_output",
-                "call_id": call_id,
-                "output": text_of(&res)
-            }));
+            pending_outputs.push(AstraWireSession::tool_output_item(
+                item,
+                &call_id,
+                text_of(&res),
+            ));
         }
         Err(error) => {
             admission.retire("uncertain_driver_transport");
@@ -1396,11 +1435,12 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
     );
     let tools_schema = driver_tools_schema();
 
-    let mut wire = AstraWireSession::new(
+    let mut wire = AstraWireSession::with_developer_prompt(
         profile.clone(),
         auth.codex_chatgpt,
         session_id.clone(),
-        SKYDIVE_INSTRUCTIONS.to_owned(),
+        SKYDIVE_SHORT_INSTRUCTIONS.to_owned(),
+        Some(CUA_REPL_DEVELOPER_PROMPT.to_owned()),
         tools_schema,
     );
     let prewarm_payload = if auth.codex_chatgpt {
@@ -1412,14 +1452,30 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
     let prewarm_sid = session_id.clone();
     let prewarm_handle = nanocode_executor::spawn(async move {
         let mut link = ModelLink::connect(&prewarm_auth, &prewarm_sid, None).await?;
+        let mut priority_rejected = false;
         let prewarm_resp = if let Some(payload) = prewarm_payload.as_ref() {
-            link.prewarm(payload).await
+            match link.prewarm(payload).await {
+                PrewarmOutcome::Ready(id) => Some(id),
+                PrewarmOutcome::PriorityRejected => {
+                    priority_rejected = true;
+                    let mut retry = payload.clone();
+                    if let Some(map) = retry.as_object_mut() {
+                        map.remove("service_tier");
+                    }
+                    match link.prewarm(&retry).await {
+                        PrewarmOutcome::Ready(id) => Some(id),
+                        _ => None,
+                    }
+                }
+                PrewarmOutcome::Skipped => None,
+            }
         } else {
             None
         };
-        Ok::<(ModelLink, Option<String>), Box<dyn std::error::Error + Send + Sync>>((
+        Ok::<(ModelLink, Option<String>, bool), Box<dyn std::error::Error + Send + Sync>>((
             link,
             prewarm_resp,
+            priority_rejected,
         ))
     });
 
@@ -1487,7 +1543,7 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
     let initial_ax_summary = initial["structuredContent"]["ax_summary"]
         .as_str()
         .or_else(|| initial["structuredContent"]["ax_tree"].as_str())
-        .map(|s| s.chars().take(2400).collect::<String>())
+        .map(|s| s.chars().take(2800).collect::<String>())
         .filter(|s| !s.trim().is_empty());
     emit_hud(
         &HudEvent::FrameCaptured {
@@ -1504,9 +1560,12 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
 
     let init_w = initial["structuredContent"]["width"].as_u64().unwrap_or(0);
     let init_h = initial["structuredContent"]["height"].as_u64().unwrap_or(0);
-    let (mut model_link, prewarm_resp_id) = prewarm_handle
+    let (mut model_link, prewarm_resp_id, priority_rejected) = prewarm_handle
         .await
         .map_err(|e| format!("model prewarm task failed: {e}"))??;
+    if priority_rejected {
+        wire.disable_priority_tier();
+    }
     wire.record_upgrade_turn_state(model_link.turn_state());
     wire.set_previous_response_id(prewarm_resp_id);
 
@@ -1554,8 +1613,14 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
         let mut input_items = std::mem::take(&mut pending_outputs);
         let mut user_content = Vec::new();
         if turn == 1 {
+            if wire.previous_response_id().is_none() {
+                input_items.push(json!({
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": CUA_REPL_DEVELOPER_PROMPT}]
+                }));
+            }
             let mut prompt = format!(
-                "Task: {}\nTarget pid={pid} window_id={window_id} screenshot={init_w}x{init_h}. Click coordinates (x, y) are in screenshot coordinates (0..{init_w}, 0..{init_h}). Prefer batching multi-step visible operations in one js call (await sky.click(...), await sky.typeText(...), await sky.paste(...), await sky.setValue(...), await sky.annotate(...)) and call done when verified.",
+                "Task: {}\nTarget pid={pid} window_id={window_id} screenshot={init_w}x{init_h} (app is already bound). Batch actions into ONE cua_repl call (each await on its own line for live streaming) and call done(summary) once verified.",
                 args.task
             );
             if let Some(ax) = &initial_ax_summary {
@@ -1722,10 +1787,11 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
 
         let mut saw_call = false;
         let mut turn_dispatch_ms = 0u64;
+        let mut streamed_calls: HashMap<String, StreamedCallAccum> = HashMap::new();
         let completed_resp = loop {
             let batch = model_link.next_events(&mut wire).await?;
             let mut finished_resp: Option<Value> = None;
-            let mut retry_audio = false;
+            let mut retry_turn = false;
             for ev in batch {
                 match ev {
                     WireTurnEvent::TextDelta { phase, text } => {
@@ -1740,6 +1806,56 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
                                 let _ = sock.send(Message::Text(voice_ev.to_string().into())).await;
                             }
                         }
+                    }
+                    WireTurnEvent::StreamedStatement {
+                        call_id,
+                        statement,
+                        ..
+                    } => {
+                        if let Some(reason) = gate.interrupted() {
+                            let _ = driver
+                                .call_tool("interrupt", json!({"reason": reason.name()}))
+                                .await;
+                            emit_hud(
+                                &HudEvent::Interrupted { reason },
+                                args.json,
+                                args.sideband,
+                                &initial_handoff_id,
+                            );
+                            return Ok(());
+                        }
+                        let dispatch_t0 = Instant::now();
+                        let mut host = DriverReplHost {
+                            driver: &mut driver,
+                            hud_socket: args.hud_socket.as_deref(),
+                            mode: skydive_mode,
+                            ws_connections,
+                            voice_enabled: voice_pipe.enabled(),
+                        };
+                        let acc = streamed_calls.entry(call_id).or_default();
+                        acc.statements_run += 1;
+                        if let Ok(outcome) = js_repl
+                            .eval_streamed_statement(&statement, pid, &gate, &mut host)
+                            .await
+                        {
+                            for s in &outcome.steps {
+                                if s.ok {
+                                    driver_latencies.push(s.elapsed_ms);
+                                }
+                                acc.driver_ms += s.elapsed_ms;
+                                acc.tool_calls += 1;
+                            }
+                            if !outcome.output_text.is_empty() {
+                                acc.logs.push(outcome.output_text);
+                            }
+                            if let Some(f) = outcome.final_frame_result {
+                                acc.latest_frame = Some(f);
+                            }
+                            if outcome.done_summary.is_some() {
+                                acc.done_summary = outcome.done_summary;
+                            }
+                        }
+                        turn_dispatch_ms += dispatch_t0.elapsed().as_millis() as u64;
                     }
                     WireTurnEvent::FunctionCall(item) => {
                         saw_call = true;
@@ -1764,6 +1880,7 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
                             &mut driver_latencies,
                             &mut steps_done,
                             &mut pending_outputs,
+                            &mut streamed_calls,
                         )
                         .await?;
                         turn_dispatch_ms += dispatch_t0.elapsed().as_millis() as u64;
@@ -1812,6 +1929,16 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
                         finished_resp = Some(resp);
                     }
                     WireTurnEvent::Failed(status, resp) => {
+                        let raw_err = resp.to_string();
+                        if wire.priority_tier_enabled() && raw_err.contains("service_tier") {
+                            wire.disable_priority_tier();
+                            if let Some(map) = body.as_object_mut() {
+                                map.remove("service_tier");
+                            }
+                            model_link.start_turn(&body, has_frame).await?;
+                            retry_turn = true;
+                            break;
+                        }
                         if status >= 400
                             && endpoint_supports_audio
                             && body.to_string().contains("\"input_audio\"")
@@ -1842,7 +1969,7 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
                                 }
                             }
                             model_link.start_turn(&body, has_frame).await?;
-                            retry_audio = true;
+                            retry_turn = true;
                             break;
                         }
                         let message = format!("model HTTP {status}: {resp}");
@@ -1858,7 +1985,7 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
                     }
                 }
             }
-            if retry_audio {
+            if retry_turn {
                 continue;
             }
             if let Some(resp) = finished_resp {
@@ -1888,6 +2015,15 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
                 .as_str()
                 .unwrap_or("model finished without tool calls")
                 .to_owned();
+            emit_hud_socket(
+                args.hud_socket.as_deref(),
+                driver.live_snapshot().as_ref(),
+                skydive_mode,
+                model_link.ws_connections(),
+                voice_pipe.enabled(),
+                0,
+                true,
+            );
             emit_hud(
                 &HudEvent::Completed {
                     steps: steps_done,

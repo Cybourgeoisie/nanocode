@@ -42,7 +42,11 @@ pub mod sim {
         CoupleVoiceToHeadless,
         SkipWsPrewarm,
         MutateContinuationProps,
-        SendPriorityTierOnChatGpt,
+        InvalidReasoningSummary,
+        DropPriorityTier,
+        SkipDeveloperPrewarm,
+        BreakCustomToolMode,
+        BreakStatementStreaming,
         DropStickyTurnState,
         DuplicateStreamedToolCall,
         SkipAxDiff,
@@ -50,11 +54,12 @@ pub mod sim {
         FlatSlowSettleBudget,
         FlushPartialBemTag,
         DropFramelessDelegation,
+        WrongQuicksilverHeader,
         ReplSkipInterrupt,
     }
 
     impl Mutation {
-        pub const ALL: [Self; 32] = [
+        pub const ALL: [Self; 37] = [
             Self::AcceptStaleFrame,
             Self::AcceptReorderedFrame,
             Self::SkipFocusCheck,
@@ -78,7 +83,11 @@ pub mod sim {
             Self::CoupleVoiceToHeadless,
             Self::SkipWsPrewarm,
             Self::MutateContinuationProps,
-            Self::SendPriorityTierOnChatGpt,
+            Self::InvalidReasoningSummary,
+            Self::DropPriorityTier,
+            Self::SkipDeveloperPrewarm,
+            Self::BreakCustomToolMode,
+            Self::BreakStatementStreaming,
             Self::DropStickyTurnState,
             Self::DuplicateStreamedToolCall,
             Self::SkipAxDiff,
@@ -86,6 +95,7 @@ pub mod sim {
             Self::FlatSlowSettleBudget,
             Self::FlushPartialBemTag,
             Self::DropFramelessDelegation,
+            Self::WrongQuicksilverHeader,
             Self::ReplSkipInterrupt,
         ];
 
@@ -116,7 +126,11 @@ pub mod sim {
                 Self::CoupleVoiceToHeadless => "couple_voice_to_headless",
                 Self::SkipWsPrewarm => "skip_ws_prewarm",
                 Self::MutateContinuationProps => "mutate_continuation_props",
-                Self::SendPriorityTierOnChatGpt => "send_priority_tier_on_chatgpt",
+                Self::InvalidReasoningSummary => "invalid_reasoning_summary",
+                Self::DropPriorityTier => "drop_priority_tier",
+                Self::SkipDeveloperPrewarm => "skip_developer_prewarm",
+                Self::BreakCustomToolMode => "break_custom_tool_mode",
+                Self::BreakStatementStreaming => "break_statement_streaming",
                 Self::DropStickyTurnState => "drop_sticky_turn_state",
                 Self::DuplicateStreamedToolCall => "duplicate_streamed_tool_call",
                 Self::SkipAxDiff => "skip_ax_diff",
@@ -124,6 +138,7 @@ pub mod sim {
                 Self::FlatSlowSettleBudget => "flat_slow_settle_budget",
                 Self::FlushPartialBemTag => "flush_partial_bem_tag",
                 Self::DropFramelessDelegation => "drop_frameless_delegation",
+                Self::WrongQuicksilverHeader => "wrong_quicksilver_header",
                 Self::ReplSkipInterrupt => "repl_skip_interrupt",
             }
         }

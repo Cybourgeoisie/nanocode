@@ -5,7 +5,8 @@ use nanocode_computer::{
     session::{
         AdmitOutcome, AstraProfile, AstraWireSession, CONTEXT_APPEND_MAX_BYTES, ClipboardGuard,
         HandoffAdmission, HandoffChannel, HandoffMode, ImageDetailMode, LiveHud, LiveStep,
-        SidebandCommand, WireTurnEvent, chunk_bem_context, sideband_context_events, synth_pcm_wav,
+        SidebandCommand, StreamingStatementParser, WireTurnEvent, chunk_bem_context,
+        sideband_context_events, synth_pcm_wav,
     },
     stream::{
         AudioWireOutcome, BATCH_STEPS_MAX, BatchStep, CaptureSource, ControlGate, DesktopMode,
@@ -16,7 +17,11 @@ use nanocode_computer::{
         sim as stream_sim, step_line, validate_hold_duration_ms, validate_wait_budget_ms,
     },
     ax_diff::{AxDiffEngine, AxNode},
-    voice::{BemChannelParser, BemPhase, PersistentWsPool, VoiceAction, VoiceConfig, VoicePipe},
+    voice::{
+        BemChannelParser, BemPhase, CHATGPT_REALTIME_MODEL, PersistentWsPool, VoiceAction,
+        VoiceConfig, VoicePipe, chatgpt_live_sideband_url, chatgpt_realtime_alpha_header,
+        parse_call_id_from_location,
+    },
 };
 
 use crate::rng::{FNV_OFFSET, Rng, fnv};
@@ -1041,16 +1046,17 @@ fn run_voice_and_ws_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String>
 
 fn run_astra_wire_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
     let tools = serde_json::json!([
-        {"type": "function", "name": "js", "parameters": {"type": "object"}},
-        {"type": "function", "name": "click", "parameters": {"type": "object"}},
-        {"type": "function", "name": "screen_annotate", "parameters": {"type": "object"}},
+        {"type": "custom", "name": "cua_repl"},
     ]);
     let session_id = format!("sim-cua-{}", rng.range(100, 9999));
-    let mut wire = AstraWireSession::new(
+    let instructions = "You are a fast CUA agent.";
+    let developer_prompt = "Use cua_repl custom tool for desktop actions.";
+    let mut wire = AstraWireSession::with_developer_prompt(
         AstraProfile::turbo(),
         true,
         session_id,
-        "You are a fast CUA agent.".into(),
+        instructions.into(),
+        Some(developer_prompt.into()),
         tools,
     );
     let sticky = format!("ts-{}", rng.range(1000, 99999));
@@ -1064,8 +1070,17 @@ fn run_astra_wire_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
     if prewarm["generate"] != false || prewarm["type"] != "response.create" {
         return Err(format!("invalid WS prewarm payload: {prewarm}"));
     }
-    if prewarm.get("service_tier").is_some() {
-        return Err("ChatGPT Codex WS prewarm sent forbidden service_tier".into());
+    if prewarm["input"][0]["role"] != "developer" || prewarm["instructions"] == developer_prompt {
+        return Err(format!("WS prewarm missing developer prompt input or clobbered instructions: {prewarm}"));
+    }
+    if prewarm["service_tier"] != "priority" {
+        return Err(format!("WS prewarm dropped priority service_tier: {prewarm}"));
+    }
+    if prewarm["reasoning"].get("summary").is_some_and(|v| !v.is_null()) {
+        return Err(format!("WS prewarm included forbidden reasoning.summary: {prewarm}"));
+    }
+    if prewarm["tools"][0]["type"] != "custom" || prewarm["tools"][0]["name"] != "cua_repl" {
+        return Err(format!("WS prewarm broke custom tool mode: {prewarm}"));
     }
     if prewarm["client_metadata"]["x-codex-responses-lite"] != "true" {
         return Err("ChatGPT Codex WS prewarm missing x-codex-responses-lite metadata".into());
@@ -1077,14 +1092,35 @@ fn run_astra_wire_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
         return Err("AstraWireSession failed to seed Turn 1 previous_response_id from prewarm".into());
     }
 
+    let mut parser = StreamingStatementParser::new();
+    let p1 = parser.push_delta("await sky.type(\"a;b\"); ");
+    let p2 = parser.push_delta("if (ok) { await sky.click(1, 2); await sky.click(3, 4); }\n");
+    let p3 = parser.push_delta("await sky.click(5, 6)");
+    let p4 = parser.finish();
+    if p1 != vec!["await sky.type(\"a;b\")".to_owned()]
+        || p2 != vec!["if (ok) { await sky.click(1, 2); await sky.click(3, 4); }".to_owned()]
+        || !p3.is_empty()
+        || p4 != vec!["await sky.click(5, 6)".to_owned()]
+    {
+        return Err(format!(
+            "StreamingStatementParser failed statement boundary invariants: {p1:?} {p2:?} {p3:?} {p4:?}"
+        ));
+    }
+
     let turns = 3 + rng.range(1, 5);
     for t in 0..turns {
         wire.begin_turn();
         let req = wire.build_turn_request(serde_json::json!([
             {"role": "user", "content": [{"type": "input_text", "text": format!("turn {t}")}]}
         ]));
-        if req.get("service_tier").is_some() {
-            return Err("ChatGPT Codex WS turn sent forbidden service_tier".into());
+        if req["service_tier"] != "priority" {
+            return Err(format!("turn {t} dropped priority service_tier"));
+        }
+        if req["reasoning"].get("summary").is_some_and(|v| !v.is_null()) {
+            return Err(format!("turn {t} included forbidden reasoning.summary"));
+        }
+        if req["tools"][0]["type"] != "custom" || req["tools"][0]["name"] != "cua_repl" {
+            return Err(format!("turn {t} broke custom tool mode"));
         }
         if req["previous_response_id"].as_str().is_none() {
             return Err(format!("turn {t} lost incremental previous_response_id"));
@@ -1097,16 +1133,72 @@ fn run_astra_wire_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
         }
 
         let call_id = format!("call_{t}_{}", rng.range(1, 999));
-        let fn_item = serde_json::json!({
-            "type": "function_call",
+        let added = wire.on_ws_event(&serde_json::json!({
+            "type": "response.output_item.added",
+            "item": {
+                "type": "custom_tool_call",
+                "call_id": call_id,
+                "name": "cua_repl",
+            },
+        }));
+        if !added.is_empty() {
+            return Err(format!("response.output_item.added emitted unexpected events: {added:?}"));
+        }
+
+        let stmt_a = format!("await sky.type(\"semi;colon-{t}\")");
+        let stmt_b = format!("if (true) {{ await sky.click(10, {}); }}", 20 + t);
+        let stmt_c = format!("await sky.click(30, {})", 40 + t);
+        let d1 = wire.on_ws_event(&serde_json::json!({
+            "type": "response.custom_tool_call_input.delta",
+            "delta": format!("{stmt_a}; "),
+        }));
+        let d2 = wire.on_ws_event(&serde_json::json!({
+            "type": "response.custom_tool_call_input.delta",
+            "delta": format!("{stmt_b}\n{stmt_c}"),
+        }));
+        let streamed_before_done: Vec<String> = d1
+            .into_iter()
+            .chain(d2)
+            .filter_map(|ev| match ev {
+                WireTurnEvent::StreamedStatement {
+                    call_id: cid,
+                    tool_name,
+                    statement,
+                } if cid == call_id && tool_name == "cua_repl" => Some(statement),
+                _ => None,
+            })
+            .collect();
+        if streamed_before_done != vec![stmt_a.clone(), stmt_b.clone()] {
+            return Err(format!(
+                "expected 2 streamed statements before output_item.done, got {streamed_before_done:?}"
+            ));
+        }
+
+        let custom_item = serde_json::json!({
+            "type": "custom_tool_call",
             "call_id": call_id,
-            "name": "js",
-            "arguments": "{\"code\":\"await sky.click(10, 20)\"}",
+            "name": "cua_repl",
+            "input": format!("{stmt_a}; {stmt_b}\n{stmt_c}"),
         });
+        let tool_out = AstraWireSession::tool_output_item(&custom_item, &call_id, "ok".into());
+        if tool_out["type"] != "custom_tool_call_output" || tool_out["call_id"] != call_id {
+            return Err(format!("tool_output_item broke custom_tool_call_output: {tool_out}"));
+        }
+
         let early = wire.on_ws_event(&serde_json::json!({
             "type": "response.output_item.done",
-            "item": fn_item,
+            "item": custom_item,
         }));
+        let trailing_stmts: Vec<String> = early
+            .iter()
+            .filter_map(|ev| match ev {
+                WireTurnEvent::StreamedStatement { statement, .. } => Some(statement.clone()),
+                _ => None,
+            })
+            .collect();
+        if trailing_stmts != vec![stmt_c] {
+            return Err(format!("expected trailing streamed statement on output_item.done, got {trailing_stmts:?}"));
+        }
         let early_calls = early
             .iter()
             .filter(|ev| matches!(ev, WireTurnEvent::FunctionCall(_)))
@@ -1120,7 +1212,7 @@ fn run_astra_wire_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
             "type": "response.completed",
             "response": {
                 "id": resp_id,
-                "output": [fn_item],
+                "output": [custom_item],
             }
         }));
         let dup_calls = done
@@ -1129,7 +1221,7 @@ fn run_astra_wire_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
             .count();
         if dup_calls != 0 {
             return Err(format!(
-                "streamed function_call was duplicated on response.completed ({dup_calls} extra)"
+                "streamed custom_tool_call was duplicated on response.completed ({dup_calls} extra)"
             ));
         }
         if wire.previous_response_id() != Some(resp_id.as_str()) {
@@ -1217,14 +1309,47 @@ fn run_sky_ax_and_settle_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), St
 }
 
 fn run_frameless_voice_and_bem_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
+    if chatgpt_realtime_alpha_header() != "quicksilver=v2" {
+        return Err(format!(
+            "chatgpt_realtime_alpha_header mismatch: {}",
+            chatgpt_realtime_alpha_header()
+        ));
+    }
     let frameless = VoicePipe::new(VoiceConfig::frameless_bidi(true));
-    let Some(fu) = frameless.session_update_frameless(&[serde_json::json!({"role": "system", "text": "skydive"})]) else {
+    let initial_items = [serde_json::json!({"role": "system", "text": "skydive"})];
+    let Some(fu) = frameless.session_update_frameless(&initial_items) else {
         return Err("frameless_bidi session_update_frameless returned None".into());
     };
+    if fu["session"]["model"] != CHATGPT_REALTIME_MODEL {
+        return Err(format!("frameless_bidi wrong realtime model: {fu}"));
+    }
     if fu["session"]["delegation"]["type"] != "client"
         || fu["session"]["delegation"]["ack_filler"] != true
     {
         return Err(format!("frameless_bidi missing client delegation + ack_filler: {fu}"));
+    }
+    let Some(call_req) = frameless.chatgpt_call_request("v=0\r\ns=-\r\n", &initial_items) else {
+        return Err("chatgpt_call_request returned None".into());
+    };
+    if call_req["sdp"] != "v=0\r\ns=-\r\n"
+        || call_req["session"]["model"] != CHATGPT_REALTIME_MODEL
+        || call_req["session"]["delegation"]["type"] != "client"
+    {
+        return Err(format!("chatgpt_call_request invalid payload: {call_req}"));
+    }
+    let rtc_id = format!("rtc_{}", rng.range(1000, 99999));
+    let rtc_loc = format!("https://chatgpt.com/backend-api/realtime/calls/{rtc_id}?intent=quicksilver");
+    if parse_call_id_from_location(&rtc_loc).as_deref() != Some(rtc_id.as_str()) {
+        return Err(format!("parse_call_id_from_location failed for rtc id: {rtc_loc}"));
+    }
+    let uuid_id = "550e8400-e29b-41d4-a716-446655440000";
+    let uuid_loc = format!("/backend-api/realtime/calls/{uuid_id}");
+    if parse_call_id_from_location(&uuid_loc).as_deref() != Some(uuid_id) {
+        return Err(format!("parse_call_id_from_location failed for uuid: {uuid_loc}"));
+    }
+    let sideband_url = chatgpt_live_sideband_url(&rtc_id);
+    if sideband_url != format!("wss://chatgpt.com/backend-api/live/{rtc_id}") {
+        return Err(format!("chatgpt_live_sideband_url mismatch: {sideband_url}"));
     }
 
     let gate = ControlGate::new();
@@ -1297,7 +1422,11 @@ fn run_frameless_voice_and_bem_phase(rng: &mut Rng, digest: &mut u64) -> Result<
     }
     for ev in &chunks {
         let len = ev["text"].as_str().map_or(0, str::len);
-        if ev["type"] != "delegation.context.append" || len == 0 || len > CONTEXT_APPEND_MAX_BYTES {
+        if ev["type"] != "delegation.context.append"
+            || ev["delegation_item_id"] != del_id
+            || len == 0
+            || len > CONTEXT_APPEND_MAX_BYTES
+        {
             return Err(format!("invalid delegation.context.append chunk: {ev}"));
         }
     }

@@ -10,18 +10,57 @@ use nanocode_sys::base64::STANDARD;
 use serde_json::{Value, json};
 
 pub const DEFAULT_REALTIME_MODEL: &str = "gpt-realtime-1.5";
+pub const CHATGPT_REALTIME_MODEL: &str = "gpt-live-1.1-codex";
 pub const DEFAULT_VOICE_NAME: &str = "marin";
+pub const CHATGPT_VOICE_NAME: &str = "cove";
 pub const REALTIME_SAMPLE_RATE_HZ: u32 = 24_000;
-pub const CODEX_REALTIME_WS: &str = "wss://chatgpt.com/backend-api/codex/realtime";
+pub const OPENAI_ALPHA_QUICKSILVER: &str = "quicksilver=v2";
+pub const ATTESTATION_UNAVAILABLE: &str = r#"{"v":1,"s":1}"#;
+pub const CHATGPT_REALTIME_CALLS_URL: &str =
+    "https://chatgpt.com/backend-api/realtime/calls?intent=quicksilver&architecture=avas";
+pub const CHATGPT_LIVE_SIDEBAND_BASE: &str = "wss://chatgpt.com/backend-api/live";
 pub const OPENAI_REALTIME_WS: &str = "wss://api.openai.com/v1/realtime?model=gpt-realtime-1.5";
 
 #[must_use]
 pub const fn default_voice_url(codex_chatgpt: bool) -> &'static str {
     if codex_chatgpt {
-        CODEX_REALTIME_WS
+        CHATGPT_LIVE_SIDEBAND_BASE
     } else {
         OPENAI_REALTIME_WS
     }
+}
+
+#[must_use]
+pub fn chatgpt_realtime_alpha_header() -> &'static str {
+    if sim::mutated(sim::Mutation::WrongQuicksilverHeader) {
+        "realtime=v1"
+    } else {
+        OPENAI_ALPHA_QUICKSILVER
+    }
+}
+
+#[must_use]
+pub fn chatgpt_live_sideband_url(call_id: &str) -> String {
+    let trimmed = call_id.trim().trim_matches('/');
+    format!("{CHATGPT_LIVE_SIDEBAND_BASE}/{trimmed}")
+}
+
+#[must_use]
+pub fn parse_call_id_from_location(location: &str) -> Option<String> {
+    location
+        .split('?')
+        .next()
+        .unwrap_or(location)
+        .rsplit('/')
+        .find(|seg| {
+            (seg.starts_with("rtc_") && seg.len() > 4)
+                || (seg.len() == 36
+                    && seg.char_indices().all(|(i, c)| match i {
+                        8 | 13 | 18 | 23 => c == '-',
+                        _ => c.is_ascii_hexdigit(),
+                    }))
+        })
+        .map(str::to_owned)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -242,6 +281,8 @@ impl VoiceConfig {
         Self {
             enabled: true,
             audio_consent,
+            realtime_model: CHATGPT_REALTIME_MODEL.to_owned(),
+            voice: CHATGPT_VOICE_NAME.to_owned(),
             protocol: RealtimeProtocolMode::FramelessBidi,
             ack_filler: true,
             ..Self::headless()
@@ -427,18 +468,36 @@ impl VoicePipe {
         let events: Vec<Value> = chunks
             .into_iter()
             .map(|chunk| {
-                json!({
-                    "type": "delegation.context.append",
-                    "delegation_id": delegation_id,
-                    "channel": channel.as_str(),
-                    "text": chunk,
-                })
+                if sim::mutated(sim::Mutation::WrongQuicksilverHeader) {
+                    json!({
+                        "type": "delegation.context.append",
+                        "channel": channel.as_str(),
+                        "text": chunk,
+                    })
+                } else {
+                    json!({
+                        "type": "delegation.context.append",
+                        "delegation_item_id": delegation_id,
+                        "delegation_id": delegation_id,
+                        "channel": channel.as_str(),
+                        "text": chunk,
+                    })
+                }
             })
             .collect();
         let count = events.len() as u64;
         self.state
             .update(|state| state.stats.backpipe_messages += count);
         events
+    }
+
+    #[must_use]
+    pub fn chatgpt_call_request(&self, sdp_offer: &str, initial_items: &[Value]) -> Option<Value> {
+        let update = self.session_update_frameless(initial_items)?;
+        Some(json!({
+            "sdp": sdp_offer,
+            "session": update["session"],
+        }))
     }
 
     #[must_use]
@@ -519,6 +578,7 @@ impl VoicePipe {
                     for chunk in chunk_utf8_bytes(text, CONTEXT_APPEND_MAX_BYTES) {
                         events.push(json!({
                             "type": "delegation.context.append",
+                            "delegation_item_id": handoff_id,
                             "delegation_id": handoff_id,
                             "channel": channel.as_str(),
                             "text": chunk,

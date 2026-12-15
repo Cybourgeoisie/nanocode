@@ -14,6 +14,8 @@ const readline = require("node:readline");
 let nextCallId = 1;
 const pendingCalls = new Map();
 let activeLogs = [];
+let doneSummary = null;
+let pendingSyntaxPrefix = "";
 
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + "\n");
@@ -32,37 +34,143 @@ function formatArg(a) {
   try { return JSON.stringify(a); } catch (_) { return String(a); }
 }
 
+function parseKeySpec(key, optsOrMods, durationMs) {
+  if (typeof key === "object" && key !== null) {
+    return key;
+  }
+  const raw = String(key || "").trim();
+  const parts = raw.split("+").map((p) => p.trim()).filter(Boolean);
+  const modifiers = [];
+  let mainKey = raw;
+  if (parts.length > 1) {
+    mainKey = parts[parts.length - 1];
+    for (let i = 0; i < parts.length - 1; i++) {
+      const m = parts[i].toLowerCase();
+      if (m === "super" || m === "meta" || m === "command" || m === "cmd") modifiers.push("cmd");
+      else if (m === "control" || m === "ctrl") modifiers.push("ctrl");
+      else if (m === "option" || m === "alt") modifiers.push("alt");
+      else if (m === "shift") modifiers.push("shift");
+    }
+  }
+  if (Array.isArray(optsOrMods)) {
+    for (const m of optsOrMods) modifiers.push(String(m));
+  }
+  const normalizedKey = mainKey.toLowerCase() === "return" ? "return"
+    : mainKey.toLowerCase() === "enter" ? "return"
+    : mainKey.toLowerCase() === "escape" ? "escape"
+    : mainKey.toLowerCase() === "esc" ? "escape"
+    : mainKey.toLowerCase() === "backspace" ? "backspace"
+    : mainKey.toLowerCase() === "tab" ? "tab"
+    : mainKey.toLowerCase() === "space" ? "space"
+    : mainKey;
+  const args = { key: normalizedKey };
+  if (modifiers.length) args.modifiers = modifiers;
+  const dur = typeof durationMs === "number"
+    ? durationMs
+    : (optsOrMods && typeof optsOrMods === "object" && typeof optsOrMods.durationMs === "number")
+      ? optsOrMods.durationMs
+      : undefined;
+  if (typeof dur === "number") args.duration_ms = dur;
+  return args;
+}
+
+function parseClickArgs(target, yOrOpts, maybeOpts) {
+  if (typeof target === "number" && typeof yOrOpts === "number") {
+    return Object.assign({ x: target, y: yOrOpts }, maybeOpts || {});
+  }
+  if (typeof target === "number") {
+    const out = { element_index: target };
+    const opts = (typeof yOrOpts === "object" && yOrOpts !== null) ? yOrOpts : {};
+    if (opts.mouseButton || opts.button) {
+      const b = String(opts.mouseButton || opts.button).toLowerCase();
+      out.button = b === "r" || b === "right" ? "right" : b === "m" || b === "middle" ? "middle" : "left";
+    }
+    if (typeof opts.clickCount === "number" || typeof opts.count === "number") {
+      out.count = opts.clickCount || opts.count;
+    }
+    if (typeof opts.durationMs === "number" || typeof opts.duration_ms === "number") {
+      out.duration_ms = opts.durationMs || opts.duration_ms;
+    }
+    if (Array.isArray(opts.modifiers)) out.modifiers = opts.modifiers;
+    return out;
+  }
+  if (Array.isArray(target) && target.length >= 2) {
+    const out = { x: Number(target[0]), y: Number(target[1]) };
+    const opts = (typeof yOrOpts === "object" && yOrOpts !== null) ? yOrOpts : {};
+    if (opts.mouseButton || opts.button) {
+      const b = String(opts.mouseButton || opts.button).toLowerCase();
+      out.button = b === "r" || b === "right" ? "right" : b === "m" || b === "middle" ? "middle" : "left";
+    }
+    if (typeof opts.clickCount === "number" || typeof opts.count === "number") {
+      out.count = opts.clickCount || opts.count;
+    }
+    if (typeof opts.durationMs === "number" || typeof opts.duration_ms === "number") {
+      out.duration_ms = opts.durationMs || opts.duration_ms;
+    }
+    if (Array.isArray(opts.modifiers)) out.modifiers = opts.modifiers;
+    return out;
+  }
+  if (typeof target === "object" && target !== null) {
+    return target;
+  }
+  return {};
+}
+
+function parseDirection(d) {
+  const s = String(d || "down").toLowerCase();
+  if (s === "u" || s === "up") return "up";
+  if (s === "l" || s === "left") return "left";
+  if (s === "r" || s === "right") return "right";
+  return "down";
+}
+
 const sky = {
-  click(xOrOpts, y, opts) {
-    if (typeof xOrOpts === "object" && xOrOpts !== null) {
-      return callHost("click", xOrOpts);
-    }
-    return callHost("click", Object.assign({ x: xOrOpts, y }, opts || {}));
+  click(target, yOrOpts, opts) {
+    return callHost("click", parseClickArgs(target, yOrOpts, opts));
   },
-  drag(fromXOrOpts, fromY, toX, toY) {
-    if (typeof fromXOrOpts === "object" && fromXOrOpts !== null) {
-      return callHost("drag", fromXOrOpts);
+  drag(fromOrOpts, toOrFromY, toX, toY) {
+    if (Array.isArray(fromOrOpts) && Array.isArray(toOrFromY)) {
+      return callHost("drag", {
+        from_x: Number(fromOrOpts[0]),
+        from_y: Number(fromOrOpts[1]),
+        to_x: Number(toOrFromY[0]),
+        to_y: Number(toOrFromY[1]),
+      });
     }
-    return callHost("drag", { from_x: fromXOrOpts, from_y: fromY, to_x: toX, to_y: toY });
+    if (typeof fromOrOpts === "object" && fromOrOpts !== null) {
+      return callHost("drag", fromOrOpts);
+    }
+    return callHost("drag", { from_x: fromOrOpts, from_y: toOrFromY, to_x: toX, to_y: toY });
   },
   typeText(text) { return callHost("type_text", { text: String(text) }); },
   type_text(text) { return callHost("type_text", { text: String(text) }); },
   paste(text) { return callHost("paste", { text: String(text) }); },
-  pressKey(key, modifiers, duration_ms) {
-    if (typeof key === "object" && key !== null) {
-      return callHost("press_key", key);
-    }
-    const args = { key: String(key) };
-    if (Array.isArray(modifiers)) args.modifiers = modifiers;
-    if (typeof duration_ms === "number") args.duration_ms = duration_ms;
-    return callHost("press_key", args);
+  pressKey(key, optsOrMods, durationMs) {
+    return callHost("press_key", parseKeySpec(key, optsOrMods, durationMs));
   },
-  press_key(key, modifiers, duration_ms) { return sky.pressKey(key, modifiers, duration_ms); },
-  scroll(xOrOpts, y, dx, dy) {
-    if (typeof xOrOpts === "object" && xOrOpts !== null) {
-      return callHost("scroll", xOrOpts);
+  press_key(key, optsOrMods, durationMs) { return sky.pressKey(key, optsOrMods, durationMs); },
+  scroll(targetOrOpts, dirOrY, pagesOrDx, dy) {
+    if (Array.isArray(targetOrOpts)) {
+      const pages = typeof pagesOrDx === "number" ? pagesOrDx : (pagesOrDx && pagesOrDx.pixels ? pagesOrDx.pixels / 240 : 1);
+      return callHost("scroll", {
+        x: Number(targetOrOpts[0]),
+        y: Number(targetOrOpts[1]),
+        direction: parseDirection(dirOrY),
+        pages,
+      });
     }
-    return callHost("scroll", { x: xOrOpts, y, dx: dx || 0, dy: dy || 0 });
+    if (typeof targetOrOpts === "number" && typeof dirOrY === "string") {
+      const pages = typeof pagesOrDx === "number" ? pagesOrDx : 1;
+      return callHost("scroll", {
+        element_index: targetOrOpts,
+        direction: parseDirection(dirOrY),
+        pages,
+      });
+    }
+    if (typeof targetOrOpts === "object" && targetOrOpts !== null) {
+      return callHost("scroll", targetOrOpts);
+    }
+    return callHost("scroll", { x: targetOrOpts, y: dirOrY, dx: pagesOrDx || 0, dy: dy || 0 });
   },
   setValue(element_index, value) {
     if (typeof element_index === "object" && element_index !== null) {
@@ -85,16 +193,56 @@ const sky = {
     return callHost("perform_secondary_action", { element_index, action: String(action) });
   },
   perform_secondary_action(element_index, action) { return sky.performSecondaryAction(element_index, action); },
-  observe(opts) {
-    return callHost("observe", Object.assign({ include_ax: true, include_screenshot: false }, opts || {}));
+  async getAXState(opts) {
+    const o = opts || {};
+    const res = await callHost("observe", {
+      include_ax: true,
+      include_screenshot: false,
+      disable_diff: Boolean(o.disableDiffing || o.disable_diff),
+    });
+    const text = (res && typeof res === "object" && typeof res.ax_summary === "string")
+      ? res.ax_summary
+      : formatArg(res);
+    if (o.emit !== false) activeLogs.push(text);
+    return text;
   },
+  async getScreenshot(opts) {
+    const res = await callHost("observe", {
+      include_ax: false,
+      include_screenshot: true,
+    });
+    return res;
+  },
+  async getAXStateAndScreenshot(opts) {
+    const o = opts || {};
+    const res = await callHost("observe", {
+      include_ax: true,
+      include_screenshot: true,
+      disable_diff: Boolean(o.disableDiffing || o.disable_diff),
+    });
+    const state = (res && typeof res === "object" && typeof res.ax_summary === "string")
+      ? res.ax_summary
+      : formatArg(res);
+    if (o.emit !== false) activeLogs.push(state);
+    return { state, screenshot: res };
+  },
+  observe(opts) {
+    const o = opts || {};
+    return callHost("observe", Object.assign({
+      include_ax: true,
+      include_screenshot: false,
+      disable_diff: Boolean(o.disableDiffing || o.disable_diff),
+    }, o));
+  },
+  axTree(opts) { return sky.getAXState(opts); },
   annotate(opts) { return callHost("screen_annotate", opts || {}); },
   screen_annotate(opts) { return callHost("screen_annotate", opts || {}); },
-  axTree(opts) {
-    return callHost("observe", Object.assign({ include_ax: true, include_screenshot: false }, opts || {}));
-  },
   waitForChange(timeout_ms) {
-    return callHost("observe", { include_ax: false, include_screenshot: true, wait_for_change_ms: Math.min(Math.max(10, Number(timeout_ms) || 250), 2000) });
+    return callHost("observe", {
+      include_ax: false,
+      include_screenshot: true,
+      wait_for_change_ms: Math.min(Math.max(10, Number(timeout_ms) || 220), 2000),
+    });
   },
   listApps(best_effort) { return callHost("list_apps", { best_effort: Boolean(best_effort) }); },
   listWindows() { return callHost("list_windows", {}); },
@@ -107,16 +255,37 @@ const sky = {
   write(...args) { activeLogs.push(args.map(formatArg).join(" ")); },
 };
 
+const nodeRepl = {
+  write(...args) { activeLogs.push(args.map(formatArg).join(" ")); },
+  async emitImage() { return undefined; },
+};
+
 const cua = {
-  getApp() { return sky; },
-  getFrontmostApp() { return sky; },
+  computer: { target: "mac" },
+  async getApp() { return sky; },
+  async getFrontmostApp() { return sky; },
+  async getState() {
+    const apps = await sky.listApps(false);
+    const ax = await sky.getAXState({ emit: true });
+    return { apps, ax };
+  },
+  listApps: sky.listApps,
+  listWindows: sky.listWindows,
   sleep: sky.sleep,
   write: sky.write,
 };
 
+function done(summary) {
+  doneSummary = String(summary || "completed");
+  return doneSummary;
+}
+
 const sandbox = {
+  app: sky,
   sky,
   cua,
+  nodeRepl,
+  done,
   sleep: sky.sleep,
   write: sky.write,
   setTimeout,
@@ -130,24 +299,52 @@ const sandbox = {
 sandbox.globalThis = sandbox;
 const ctx = vm.createContext(sandbox);
 
+function hoistSimpleTopDecl(code) {
+  const m = code.match(/^\s*(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=(.+)$/s);
+  if (m) return "globalThis." + m[1] + " =" + m[2];
+  return code;
+}
+
 async function handleEval(msg) {
   activeLogs = [];
+  doneSummary = null;
+  const candidate = pendingSyntaxPrefix ? (pendingSyntaxPrefix + "\n" + msg.code) : msg.code;
+  const source = msg.streaming ? hoistSimpleTopDecl(candidate) : candidate;
   try {
-    const wrapped = "(async () => {\n" + msg.code + "\n})()";
+    const wrapped = "(async () => {\n" + source + "\n})()";
     const result = await vm.runInContext(wrapped, ctx, { filename: "cua_repl.js" });
+    pendingSyntaxPrefix = "";
     send({
       type: "eval_done",
       id: msg.id,
       logs: activeLogs,
       value: result === undefined ? null : result,
+      done_summary: doneSummary,
+      deferred: false,
       error: null,
     });
   } catch (err) {
+    if (msg.streaming && err && err.name === "SyntaxError") {
+      pendingSyntaxPrefix = candidate;
+      send({
+        type: "eval_done",
+        id: msg.id,
+        logs: [],
+        value: null,
+        done_summary: null,
+        deferred: true,
+        error: null,
+      });
+      return;
+    }
+    pendingSyntaxPrefix = "";
     send({
       type: "eval_done",
       id: msg.id,
       logs: activeLogs,
       value: null,
+      done_summary: doneSummary,
+      deferred: false,
       error: err && err.stack ? String(err.stack) : String(err),
     });
   }
@@ -160,6 +357,14 @@ rl.on("line", (line) => {
   try { msg = JSON.parse(line); } catch (_) { return; }
   if (msg.type === "eval") {
     void handleEval(msg);
+  } else if (msg.type === "flush_pending") {
+    if (pendingSyntaxPrefix) {
+      const code = pendingSyntaxPrefix;
+      pendingSyntaxPrefix = "";
+      void handleEval({ id: msg.id, code, streaming: false });
+    } else {
+      send({ type: "eval_done", id: msg.id, logs: [], value: null, done_summary: null, deferred: false, error: null });
+    }
   } else if (msg.type === "call_result") {
     const entry = pendingCalls.get(msg.id);
     if (!entry) return;
@@ -183,6 +388,7 @@ pub(super) struct ReplEvalOutcome {
     pub output_text: String,
     pub steps: Vec<ReplStepReport>,
     pub final_frame_result: Option<Value>,
+    pub done_summary: Option<String>,
 }
 
 pub(super) struct CuaJsRepl {
@@ -241,6 +447,48 @@ impl CuaJsRepl {
         gate: &Arc<ControlGate>,
         host: &mut H,
     ) -> Result<ReplEvalOutcome> {
+        self.eval_inner(code, pid, gate, host, false, true).await
+    }
+
+    pub(super) async fn eval_streamed_statement<H: ReplHost>(
+        &mut self,
+        statement: &str,
+        pid: i64,
+        gate: &Arc<ControlGate>,
+        host: &mut H,
+    ) -> Result<ReplEvalOutcome> {
+        self.eval_inner(statement, pid, gate, host, true, false).await
+    }
+
+    pub(super) async fn flush_streamed<H: ReplHost>(
+        &mut self,
+        pid: i64,
+        gate: &Arc<ControlGate>,
+        host: &mut H,
+    ) -> Result<ReplEvalOutcome> {
+        self.ensure_started()?;
+        let eval_id = self.next_eval_id;
+        self.next_eval_id += 1;
+        let mut req = serde_json::to_string(&json!({
+            "type": "flush_pending",
+            "id": eval_id,
+        }))?;
+        req.push('\n');
+        let stdin = self.stdin.as_mut().ok_or("node REPL stdin closed")?;
+        stdin.write_all(req.as_bytes()).await?;
+        stdin.flush().await?;
+        self.pump_until_done(pid, gate, host, false).await
+    }
+
+    async fn eval_inner<H: ReplHost>(
+        &mut self,
+        code: &str,
+        pid: i64,
+        gate: &Arc<ControlGate>,
+        host: &mut H,
+        streaming: bool,
+        capture_final_frame: bool,
+    ) -> Result<ReplEvalOutcome> {
         self.ensure_started()?;
         let eval_id = self.next_eval_id;
         self.next_eval_id += 1;
@@ -249,12 +497,23 @@ impl CuaJsRepl {
             "type": "eval",
             "id": eval_id,
             "code": code,
+            "streaming": streaming,
         }))?;
         req.push('\n');
         let stdin = self.stdin.as_mut().ok_or("node REPL stdin closed")?;
         stdin.write_all(req.as_bytes()).await?;
         stdin.flush().await?;
+        self.pump_until_done(pid, gate, host, capture_final_frame)
+            .await
+    }
 
+    async fn pump_until_done<H: ReplHost>(
+        &mut self,
+        pid: i64,
+        gate: &Arc<ControlGate>,
+        host: &mut H,
+        capture_final_frame: bool,
+    ) -> Result<ReplEvalOutcome> {
         let mut steps = Vec::new();
         let mut latest_frame_result: Option<Value> = None;
         let mut saw_ui_action = false;
@@ -356,7 +615,11 @@ impl CuaJsRepl {
                     stdin.flush().await?;
                 }
                 "eval_done" => {
-                    if saw_ui_action && latest_frame_result.is_none() && gate.interrupted().is_none() {
+                    if capture_final_frame
+                        && saw_ui_action
+                        && latest_frame_result.is_none()
+                        && gate.interrupted().is_none()
+                    {
                         if let Ok(obs) = host
                             .dispatch(
                                 "observe",
@@ -376,26 +639,30 @@ impl CuaJsRepl {
                         })
                         .unwrap_or_default();
                     let err_opt = msg["error"].as_str().map(str::to_owned);
+                    let done_summary = msg["done_summary"].as_str().map(str::to_owned);
                     let mut lines_out = Vec::new();
                     if !logs.is_empty() {
                         lines_out.push(logs.join("\n"));
                     }
-                    if !msg["value"].is_null() {
+                    if !msg["value"].is_null() && done_summary.is_none() {
                         lines_out.push(format!("=> {}", msg["value"]));
                     }
                     if let Some(err) = &err_opt {
                         lines_out.push(format!("ERROR: {err}"));
                     }
-                    lines_out.push(format!(
-                        "[js ok={} calls={} total_driver_ms={}]",
-                        err_opt.is_none(),
-                        steps.len(),
-                        steps.iter().map(|s| s.elapsed_ms).sum::<u64>()
-                    ));
+                    if !steps.is_empty() || err_opt.is_some() {
+                        lines_out.push(format!(
+                            "[cua_repl ok={} calls={} driver_ms={}]",
+                            err_opt.is_none(),
+                            steps.len(),
+                            steps.iter().map(|s| s.elapsed_ms).sum::<u64>()
+                        ));
+                    }
                     return Ok(ReplEvalOutcome {
                         output_text: lines_out.join("\n"),
                         steps,
                         final_frame_result: latest_frame_result,
+                        done_summary,
                     });
                 }
                 _ => {}
