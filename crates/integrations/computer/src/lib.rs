@@ -13,6 +13,8 @@ mod policy;
 pub mod session;
 pub mod stream;
 mod tools;
+pub mod transceiver;
+pub mod usage;
 pub mod voice;
 #[cfg(target_os = "macos")]
 mod worker;

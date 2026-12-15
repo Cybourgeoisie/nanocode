@@ -1079,6 +1079,134 @@ impl RealtimeCallSession {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RealtimeConversationVersion {
+    V1,
+    V2,
+    V3,
+}
+
+impl RealtimeConversationVersion {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+            Self::V3 => "v3",
+        }
+    }
+
+    #[must_use]
+    pub const fn alpha_header(self) -> &'static str {
+        match self {
+            Self::V1 => "quicksilver=v1",
+            Self::V2 => "quicksilver=v2",
+            Self::V3 => "quicksilver=v3",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceTransport {
+    WebSocket,
+    WebRtc,
+}
+
+impl VoiceTransport {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WebSocket => "websocket",
+            Self::WebRtc => "webrtc",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceSessionMode {
+    Conversational,
+    Transcription,
+}
+
+impl VoiceSessionMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Conversational => "conversational",
+            Self::Transcription => "transcription",
+        }
+    }
+}
+
+#[must_use]
+pub fn build_realtime_session_headers(
+    version: RealtimeConversationVersion,
+    session_id: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut headers = vec![("openai-alpha".into(), version.alpha_header().to_owned())];
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        headers.push(("x-session-id".into(), sid.to_owned()));
+    }
+    headers
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SdpExchange {
+    pub call_id: Option<String>,
+    pub sdp: String,
+    pub mode: VoiceSessionMode,
+    pub transport: VoiceTransport,
+}
+
+impl SdpExchange {
+    #[must_use]
+    pub fn thread_realtime_sdp_payload(&self, thread_id: &str) -> Value {
+        let mut params = serde_json::Map::new();
+        params.insert("threadId".into(), json!(thread_id));
+        params.insert("sdp".into(), json!(self.sdp));
+        params.insert("mode".into(), json!(self.mode.as_str()));
+        params.insert("transport".into(), json!(self.transport.as_str()));
+        if let Some(cid) = &self.call_id {
+            params.insert("callId".into(), json!(cid));
+            params.insert("existingCall".into(), json!(true));
+        }
+        json!({
+            "method": "thread/realtime/sdp",
+            "params": Value::Object(params),
+        })
+    }
+}
+
+#[must_use]
+pub fn thread_realtime_append_speech_payload(
+    thread_id: &str,
+    pcm_b64: &str,
+    sample_rate_hz: u32,
+    num_channels: u16,
+) -> Value {
+    json!({
+        "method": "thread/realtime/appendSpeech",
+        "params": {
+            "threadId": thread_id,
+            "audio": pcm_b64,
+            "sampleRateHz": sample_rate_hz,
+            "numChannels": num_channels,
+        },
+    })
+}
+
+#[must_use]
+pub fn audio_clear_payload() -> Value {
+    json!({"type": "audio_clear"})
+}
+
+pub fn validate_pcm48k_stereo_frame(bytes: &[u8]) -> Result<usize, String> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return Err("Skydive audio requires 48 kHz stereo PCM.".into());
+    }
+    Ok(bytes.len() / 4)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

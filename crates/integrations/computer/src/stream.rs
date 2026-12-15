@@ -68,10 +68,16 @@ pub mod sim {
         BreakWebRtcCallFlow,
         UnboundedSidebandBackoff,
         UnboundedAudioFrameQueue,
+        IgnoreTransceiverLimits,
+        SkipSessionCreatedMatch,
+        IgnoreBatchSeqOrder,
+        AllowInterleavedMemoryChunks,
+        IgnoreReservationExpiry,
+        IgnoreUsageLimits,
     }
 
     impl Mutation {
-        pub const ALL: [Self; 44] = [
+        pub const ALL: [Self; 50] = [
             Self::AcceptStaleFrame,
             Self::AcceptReorderedFrame,
             Self::SkipFocusCheck,
@@ -116,6 +122,12 @@ pub mod sim {
             Self::BreakWebRtcCallFlow,
             Self::UnboundedSidebandBackoff,
             Self::UnboundedAudioFrameQueue,
+            Self::IgnoreTransceiverLimits,
+            Self::SkipSessionCreatedMatch,
+            Self::IgnoreBatchSeqOrder,
+            Self::AllowInterleavedMemoryChunks,
+            Self::IgnoreReservationExpiry,
+            Self::IgnoreUsageLimits,
         ];
 
         #[must_use]
@@ -166,6 +178,12 @@ pub mod sim {
                 Self::BreakWebRtcCallFlow => "break_webrtc_call_flow",
                 Self::UnboundedSidebandBackoff => "unbounded_sideband_backoff",
                 Self::UnboundedAudioFrameQueue => "unbounded_audio_frame_queue",
+                Self::IgnoreTransceiverLimits => "ignore_transceiver_limits",
+                Self::SkipSessionCreatedMatch => "skip_session_created_match",
+                Self::IgnoreBatchSeqOrder => "ignore_batch_seq_order",
+                Self::AllowInterleavedMemoryChunks => "allow_interleaved_memory_chunks",
+                Self::IgnoreReservationExpiry => "ignore_reservation_expiry",
+                Self::IgnoreUsageLimits => "ignore_usage_limits",
             }
         }
 

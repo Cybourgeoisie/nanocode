@@ -1591,7 +1591,7 @@ impl AstraWireSession {
         }
     }
 
-    pub fn disable_priority_tier(&mut self) {
+    pub const fn disable_priority_tier(&mut self) {
         self.use_priority_tier = false;
     }
 

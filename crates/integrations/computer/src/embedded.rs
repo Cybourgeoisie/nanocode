@@ -129,7 +129,7 @@ pub struct DesktopSession {
     gate: Arc<ControlGate>,
     hud: Arc<LiveHud>,
     leases: Arc<Atom<Leases>>,
-    mode: DesktopMode,
+    mode: Arc<Atom<DesktopMode>>,
     policy: Option<Policy>,
     cache: TargetCache,
     ax_diff: crate::ax_diff::AxDiffEngine,
@@ -161,13 +161,24 @@ impl DesktopSession {
         leases: Arc<Atom<Leases>>,
         config: SessionConfig,
     ) -> Self {
+        Self::with_shared_mode(gate, hud, leases, Arc::new(Atom::new(config.mode)), config.policy)
+    }
+
+    #[must_use]
+    pub fn with_shared_mode(
+        gate: Arc<ControlGate>,
+        hud: Arc<LiveHud>,
+        leases: Arc<Atom<Leases>>,
+        mode: Arc<Atom<DesktopMode>>,
+        policy: Option<Policy>,
+    ) -> Self {
         Self {
             capture: CaptureHub::new(),
             gate,
             hud,
             leases,
-            mode: config.mode,
-            policy: config.policy,
+            mode,
+            policy,
             cache: TargetCache::new(),
             ax_diff: crate::ax_diff::AxDiffEngine::new(),
             fences: HashMap::new(),
@@ -176,10 +187,11 @@ impl DesktopSession {
     }
 
     pub fn call(&mut self, name: &str, args: &Value) -> Result<Value, String> {
-        if !self.mode.permits(name) {
+        let mode = self.mode.read(|m| *m);
+        if !mode.permits(name) {
             return Err(format!(
                 "Action {name} is blocked in {} mode, so nothing ran.",
-                self.mode.as_str()
+                mode.as_str()
             ));
         }
         let now_ms = self.capture.now_ms();
@@ -1064,7 +1076,7 @@ impl DesktopSession {
             macos::window_snapshot(pid).target.map(|(id, _)| id)
         });
         let hud = self.hud.snapshot().meta_json();
-        let mode = self.mode.as_str();
+        let mode = self.mode.read(|m| m.as_str());
         let Some(window_id) = window_id else {
             return Ok(done(
                 "No active capture stream.",
@@ -1104,6 +1116,7 @@ pub struct Server {
     gate: Arc<ControlGate>,
     hud: Arc<LiveHud>,
     leases: Arc<Atom<Leases>>,
+    mode: Arc<Atom<DesktopMode>>,
     tools: Value,
 }
 
@@ -1116,11 +1129,13 @@ impl Server {
         let gate = Arc::new(ControlGate::new());
         let hud = Arc::new(LiveHud::new());
         let leases = Arc::new(Atom::new(Leases::new(config.lease_idle)));
-        let session = DesktopSession::with_config(
+        let mode = Arc::new(Atom::new(config.mode));
+        let session = DesktopSession::with_shared_mode(
             Arc::clone(&gate),
             Arc::clone(&hud),
             Arc::clone(&leases),
-            config,
+            Arc::clone(&mode),
+            config.policy,
         );
         Ok(Self {
             session: Arc::new(
@@ -1129,8 +1144,30 @@ impl Server {
             gate,
             hud,
             leases,
+            mode,
             tools: tools(),
         })
+    }
+
+    #[must_use]
+    pub fn mode(&self) -> DesktopMode {
+        self.mode.read(|m| *m)
+    }
+
+    pub fn set_mode(&self, mode: DesktopMode) {
+        self.mode.update(|current| *current = mode);
+    }
+
+    pub async fn shutdown(&self) {
+        if let Ok(finished) = self
+            .session
+            .run(Some(Duration::from_secs(2)), |_| {
+                macos::flush_pending_clipboard_restore();
+            })
+            .await
+        {
+            let _ = finished.await;
+        }
     }
 
     pub const fn tools(&self) -> &Value {

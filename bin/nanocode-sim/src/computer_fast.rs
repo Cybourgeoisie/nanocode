@@ -19,11 +19,26 @@ use nanocode_computer::{
         step_line, validate_hold_duration_ms, validate_wait_budget_ms, validated_key_delay_us,
     },
     ax_diff::{AxDiffEngine, AxNode},
+    transceiver::{
+        BootstrapSession, CONTEXT_MAX_BYTES, ClientEvent, CloseReason, DEFAULT_SIGNALING_URL,
+        EVENT_MAX_BYTES, INPUT_TEXT_MAX_BYTES, ReasoningEffort, ServerEvent, SessionEffect,
+        SessionLifecycle, TelemetryEvent, TransceiverSession, WebRtcReservation, audio_clear_json,
+        build_offer_headers, command_to_ink_actions, decode_server_event, encode_client_event,
+        encode_offer_payload, is_valid_history_item_id, parse_cache_expires_at, parse_command_line,
+        resolve_signaling_url,
+    },
+    usage::{
+        PlanType, RateLimitReachedType, ReadinessBlocker, ReadinessInput, UsageHudState,
+        UsageMilestone, UsageMonitor, UsageSnapshot, evaluate_readiness,
+    },
     voice::{
         BemChannelParser, BemPhase, CHATGPT_REALTIME_CALLS_URL, CHATGPT_REALTIME_MODEL, CallState,
-        PersistentWsPool, RealtimeCallSession, SIDEBAND_RECONNECT_MAX_MS, VoiceAction, VoiceConfig,
-        VoicePipe, WEBRTC_INPUT_FRAME_SAMPLES, WEBRTC_MAX_QUEUED_FRAMES, chatgpt_live_sideband_url,
+        PersistentWsPool, RealtimeCallSession, RealtimeConversationVersion,
+        SIDEBAND_RECONNECT_MAX_MS, SdpExchange, VoiceAction, VoiceConfig, VoicePipe,
+        VoiceSessionMode, VoiceTransport, WEBRTC_INPUT_FRAME_SAMPLES, WEBRTC_MAX_QUEUED_FRAMES,
+        audio_clear_payload, build_realtime_session_headers, chatgpt_live_sideband_url,
         chatgpt_realtime_alpha_header, parse_call_id_from_location,
+        thread_realtime_append_speech_payload, validate_pcm48k_stereo_frame,
     },
 };
 
@@ -736,6 +751,8 @@ fn run(seed: u64, stats: &mut ComputerFastStats) -> Result<u64, String> {
     run_ink_dsl_and_fuzz_phase(&mut rng, &mut digest)?;
     run_quiet_guard_phase(&mut rng, &mut digest)?;
     run_webrtc_call_lifecycle_phase(&mut rng, &mut digest)?;
+    run_transceiver_protocol_phase(&mut rng, &mut digest)?;
+    run_usage_and_readiness_phase(&mut rng, &mut digest)?;
     run_sideband_phase(&mut rng, stats, &mut digest)?;
     for _ in 0..rounds {
         stats.rounds += 1;
@@ -1791,6 +1808,382 @@ fn run_webrtc_call_lifecycle_phase(rng: &mut Rng, digest: &mut u64) -> Result<()
     }
 
     *digest = fnv(*digest, &(backoff_sum + max_depth as u64).to_le_bytes());
+    Ok(())
+}
+
+fn run_transceiver_protocol_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
+    let url = resolve_signaling_url(DEFAULT_SIGNALING_URL).map_err(|e| e.to_string())?;
+    if url != "https://chatgpt.com/realtime/sd" {
+        return Err(format!("resolved signaling URL mismatch: {url}"));
+    }
+    if resolve_signaling_url("http://insecure.local/realtime/sd").is_ok() {
+        return Err("insecure http signaling URL was accepted".into());
+    }
+    if build_offer_headers("Bearer tok", None, None, None).is_ok() {
+        return Err("token with Bearer prefix was accepted".into());
+    }
+    let headers = build_offer_headers("raw_tok_123", Some("acct-1"), Some("1.0"), Some("1"))
+        .map_err(|e| e.to_string())?;
+    if !headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer raw_tok_123")
+        || !headers.iter().any(|(k, v)| k == "X-Skydive-Preview" && v == "1")
+    {
+        return Err(format!("missing expected transceiver offer headers: {headers:?}"));
+    }
+    if parse_cache_expires_at("1700000000") != Some(1_700_000_000_000) {
+        return Err("cache expiry seconds conversion failed".into());
+    }
+
+    let mut boot = BootstrapSession::new("gpt-6.3-astra");
+    boot.reasoning_effort = ReasoningEffort::XLow;
+    boot.context = Some("x".repeat(CONTEXT_MAX_BYTES + 1));
+    if boot.validate_and_encode().is_ok() {
+        return Err("oversized application context was accepted".into());
+    }
+    boot.context = Some("short context".into());
+    boot.state_checkpoint = Some(serde_json::json!({"rev": 1}));
+    if boot.validate_and_encode().is_ok() {
+        return Err("state_checkpoint without history_id was accepted".into());
+    }
+    boot.history_id = Some("hist-1".into());
+    let offer = encode_offer_payload("v=0
+o=- 0 0 IN IP4 127.0.0.1
+", &boot)
+        .map_err(|e| e.to_string())?;
+    if offer.is_empty() {
+        return Err("empty encoded offer".into());
+    }
+
+    if !is_valid_history_item_id("session12345/window0/item000001")
+        || is_valid_history_item_id("session0/window0/item000001")
+        || is_valid_history_item_id("session1/window01/item000001")
+        || is_valid_history_item_id("session1/window0/item12345")
+    {
+        return Err("history item ID validator failed".into());
+    }
+
+    let over_input = ClientEvent::InputTextAppend {
+        submission_id: "sub-1".into(),
+        text: "a".repeat(INPUT_TEXT_MAX_BYTES + 1),
+        state_revision: 1,
+    };
+    if encode_client_event(&over_input).is_ok() {
+        return Err("oversized input.text.append was accepted".into());
+    }
+    if decode_server_event(&" ".repeat(EVENT_MAX_BYTES + 1)).is_ok() {
+        return Err("oversized server event was accepted".into());
+    }
+    if audio_clear_json() != r#"{"type":"audio_clear"}"# {
+        return Err("audio_clear_json mismatch".into());
+    }
+
+    let all_cmds = [
+        "click 0.5,0.5 left",
+        "drag 0.1,0.2 0.8,0.9",
+        "scroll 0.5,0.5 0 -120",
+        "press Return",
+        "hotkey cmd+shift+p",
+        "sleep 50",
+        "wait 1700000000",
+        "stop",
+        "hangup",
+        "release",
+        "inspect",
+        "clear",
+        "box 0.1,0.1 0.3,0.2 #ff00aa",
+        "fill 0.2,0.2 0.4,0.3 blue",
+        "line 0.1,0.1 0.9,0.9 green 3",
+        "arc 0.5,0.5 0.2 0 180 cyan",
+        "polyline 0.1,0.1 0.5,0.5 0.9,0.2 #00ff00 2.5",
+        "canvas clear c1",
+        "canvas.list",
+        "ink stroke 0.1,0.2 0.3,0.4 pen5 red",
+        "ink hold 0.4,0.4",
+        "ink lift",
+        "ink move 0.5,0.5",
+        "ink down 0.5,0.5",
+        "ink off",
+        "ink copy",
+        "ink cut",
+        "ink paste",
+        "ink pen3",
+        "ink bg on #112233",
+        "ink bg off",
+        "angle 45",
+        "confirm proceed?",
+        "confirm.cancel",
+        "task.activate t_1",
+        "task.dismiss t_1",
+        "task.finish t_1",
+    ];
+    let mut ink_count = 0u64;
+    for (idx, line) in all_cmds.iter().enumerate() {
+        let parsed = parse_command_line(line).map_err(|e| format!("{line}: {e}"))?;
+        ink_count += command_to_ink_actions(&parsed, &format!("c{idx}")).len() as u64;
+    }
+    if parse_command_line("inspect extra").is_ok()
+        || parse_command_line("clear extra").is_ok()
+        || parse_command_line("click 0.5,0.5
+stop").is_ok()
+    {
+        return Err("invalid Skydive command was accepted".into());
+    }
+
+    let sess = TransceiverSession::new();
+    let sid = format!("sd_{}", rng.range(100, 999_999));
+    sess.store_reservation(WebRtcReservation {
+        sdp: "v=0
+".into(),
+        session_id: sid.clone(),
+        expiry_ms: 5_000,
+        dot_id: Some("dot-1".into()),
+        history_id: Some("hist-1".into()),
+        digest: Some("sha256:abc".into()),
+    });
+    if sess.take_valid_reservation(5_000).is_ok() {
+        return Err("expired WebRTC reservation was accepted".into());
+    }
+    sess.store_reservation(WebRtcReservation {
+        sdp: "v=0
+".into(),
+        session_id: sid.clone(),
+        expiry_ms: 10_000,
+        dot_id: Some("dot-1".into()),
+        history_id: Some("hist-1".into()),
+        digest: None,
+    });
+    let _ = sess.take_valid_reservation(9_999).map_err(|e| e.to_string())?;
+
+    sess.begin_offer(&sid, Some(7), Some("hist-1".into()));
+    if sess
+        .apply_server_event(ServerEvent::SessionCreated {
+            session_id: "wrong-id".into(),
+            state_revision: Some(7),
+            history_id: Some("hist-1".into()),
+        })
+        .is_ok()
+    {
+        return Err("mismatched session.created was accepted".into());
+    }
+    let ready = sess
+        .apply_server_event(ServerEvent::SessionCreated {
+            session_id: sid.clone(),
+            state_revision: Some(7),
+            history_id: Some("hist-1".into()),
+        })
+        .map_err(|e| e.to_string())?;
+    if ready != (SessionEffect::Ready { session_id: sid.clone() })
+        || sess.lifecycle() != (SessionLifecycle::Connected { session_id: sid })
+    {
+        return Err(format!("unexpected session.created effect: {ready:?}"));
+    }
+
+    if sess
+        .apply_server_event(ServerEvent::ComputerCommands {
+            batch_seq: 2,
+            commands: vec!["inspect".into()],
+            input_video_capture_ntp_ms: Some(1234),
+        })
+        .is_ok()
+    {
+        return Err("out-of-order batch_seq 2 accepted before batch_seq 1".into());
+    }
+    let cmd_ev = decode_server_event(
+        r#"{"type":"computer.commands","batch_seq":1,"commands":["box 0.1,0.1 0.2,0.2 red","inspect"],"input_video_capture_ntp_ms":1234}"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let _ = sess.apply_server_event(cmd_ev).map_err(|e| e.to_string())?;
+
+    sess.record_submission("sub-42");
+    let _ = sess
+        .apply_server_event(ServerEvent::ComputerInputNack {
+            submission_id: "sub-42".into(),
+            code: "busy".into(),
+            message: "retry".into(),
+        })
+        .map_err(|e| e.to_string())?;
+
+    let _ = sess
+        .apply_server_event(ServerEvent::MemoryUpdateChunk {
+            update_id: "u1".into(),
+            base_revision: 7,
+            chunk_index: 0,
+            chunk_count: 2,
+            data: "part1-".into(),
+        })
+        .map_err(|e| e.to_string())?;
+    if sess
+        .apply_server_event(ServerEvent::MemoryUpdateChunk {
+            update_id: "u2".into(),
+            base_revision: 7,
+            chunk_index: 1,
+            chunk_count: 2,
+            data: "wrong".into(),
+        })
+        .is_ok()
+    {
+        return Err("interleaved memory update chunk was accepted".into());
+    }
+    let assembled = sess
+        .apply_server_event(ServerEvent::MemoryUpdateChunk {
+            update_id: "u1".into(),
+            base_revision: 7,
+            chunk_index: 1,
+            chunk_count: 2,
+            data: "part2".into(),
+        })
+        .map_err(|e| e.to_string())?;
+    match assembled {
+        SessionEffect::MemoryUpdateAssembled { payload, .. } if payload == "part1-part2" => {}
+        other => return Err(format!("memory chunk reassembly failed: {other:?}")),
+    }
+
+    let tel = encode_client_event(&ClientEvent::TelemetryReport {
+        event_id: "ev-1".into(),
+        observed_at_ntp_ms: 9000,
+        payload: TelemetryEvent::Command {
+            command_id: "cmd-1".into(),
+            input_video_capture_ntp_ms: 8800,
+            capture_to_ready_ms: 40,
+            ready_to_start_ms: 10,
+            execution_ms: 15,
+        },
+    })
+    .map_err(|e| e.to_string())?;
+    let _ = sess
+        .apply_server_event(ServerEvent::SessionClosed {
+            reason: CloseReason::ClientClosed,
+        })
+        .map_err(|e| e.to_string())?;
+
+    let v_hdrs = build_realtime_session_headers(RealtimeConversationVersion::V3, Some("xs-9"));
+    if !v_hdrs.iter().any(|(k, v)| k == "openai-alpha" && v == "quicksilver=v3")
+        || !v_hdrs.iter().any(|(k, v)| k == "x-session-id" && v == "xs-9")
+    {
+        return Err(format!("realtime v3 headers mismatch: {v_hdrs:?}"));
+    }
+    let sdp_ex = SdpExchange {
+        call_id: Some("rtc_55".into()),
+        sdp: "v=0
+".into(),
+        mode: VoiceSessionMode::Conversational,
+        transport: VoiceTransport::WebRtc,
+    };
+    let sdp_msg = sdp_ex.thread_realtime_sdp_payload("th-1");
+    if sdp_msg["method"] != "thread/realtime/sdp" || sdp_msg["params"]["existingCall"] != true {
+        return Err(format!("thread/realtime/sdp payload invalid: {sdp_msg}"));
+    }
+    let speech_msg = thread_realtime_append_speech_payload("th-1", "AAAA", 48_000, 2);
+    if speech_msg["method"] != "thread/realtime/appendSpeech"
+        || audio_clear_payload()["type"] != "audio_clear"
+        || validate_pcm48k_stereo_frame(&[0u8; 16]).ok() != Some(4)
+        || validate_pcm48k_stereo_frame(&[0u8; 3]).is_ok()
+    {
+        return Err("realtime voice v3 / 48kHz PCM validation failed".into());
+    }
+
+    *digest = fnv(*digest, &(ink_count + tel.len() as u64).to_le_bytes());
+    Ok(())
+}
+
+fn run_usage_and_readiness_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
+    let monitor = UsageMonitor::new(80);
+    let warn_json = serde_json::json!({
+        "plan_type": "pro",
+        "rate_limit": {
+            "limit_reached": false,
+            "primary_window": {
+                "used_percent": 85.0,
+                "limit_window_seconds": 18000,
+                "reset_after_seconds": 1200
+            }
+        },
+        "credits": {"has_credits": false, "unlimited": false}
+    });
+    let warn_snap = UsageSnapshot::parse_wham_json(&warn_json)?;
+    if warn_snap.plan_type != PlanType::Pro {
+        return Err(format!("unexpected plan_type: {:?}", warn_snap.plan_type));
+    }
+    let (hud1, ms1) = monitor.update(&warn_snap);
+    if !matches!(hud1, UsageHudState::Warning { used_percent: 85, .. })
+        || ms1 != Some(UsageMilestone::NoticeShown)
+    {
+        return Err(format!("expected Warning + NoticeShown, got {hud1:?} {ms1:?}"));
+    }
+
+    let credits_json = serde_json::json!({
+        "plan_type": "plus",
+        "rate_limit": {"limit_reached": true},
+        "credits": {"has_credits": true, "unlimited": false, "balance": "14.50"}
+    });
+    let (hud2, ms2) = monitor.update(&UsageSnapshot::parse_wham_json(&credits_json)?);
+    if !matches!(hud2, UsageHudState::UsingCredits { .. })
+        || ms2 != Some(UsageMilestone::CreditsNoticeShown)
+    {
+        return Err(format!("expected UsingCredits, got {hud2:?} {ms2:?}"));
+    }
+
+    let denied_json = serde_json::json!({
+        "plan_type": "plus",
+        "rate_limit": {"limit_reached": true},
+        "rate_limit_reached_type": "plus_rate_limit_reached",
+        "blocked_model_slug": "gpt-6.3-astra",
+        "credits": {"has_credits": false, "unlimited": false}
+    });
+    let (hud3, ms3) = monitor.update(&UsageSnapshot::parse_wham_json(&denied_json)?);
+    if !matches!(
+        hud3,
+        UsageHudState::Denied {
+            reached_type: RateLimitReachedType::Plus,
+            ..
+        }
+    ) || ms3 != Some(UsageMilestone::Denied)
+    {
+        return Err(format!("expected Denied(Plus), got {hud3:?} {ms3:?}"));
+    }
+
+    let blockers = evaluate_readiness(&ReadinessInput {
+        os_major_version: Some(15),
+        min_os_major: Some(26),
+        accessibility_granted: false,
+        screen_recording_granted: true,
+        microphone_granted: false,
+        require_microphone: true,
+        network_unrestricted: false,
+        has_credentials: true,
+        account_matches: true,
+        feature_enabled: false,
+        usage_state: hud3,
+    })
+    .err()
+    .unwrap_or_default();
+    if !blockers.contains(&ReadinessBlocker::OsVersionUnsupported {
+        current: 15,
+        minimum: 26,
+    }) || !blockers.contains(&ReadinessBlocker::AccessibilityMissing)
+        || !blockers.contains(&ReadinessBlocker::MicrophoneMissing)
+        || !blockers.contains(&ReadinessBlocker::NetworkRestricted)
+        || !blockers.contains(&ReadinessBlocker::FeatureDisabled)
+    {
+        return Err(format!("readiness blockers incomplete: {blockers:?}"));
+    }
+    let ready = evaluate_readiness(&ReadinessInput {
+        os_major_version: Some(26),
+        min_os_major: Some(26),
+        accessibility_granted: true,
+        screen_recording_granted: true,
+        microphone_granted: true,
+        require_microphone: true,
+        network_unrestricted: true,
+        has_credentials: true,
+        account_matches: true,
+        feature_enabled: true,
+        usage_state: UsageHudState::Healthy,
+    });
+    if ready.is_err() {
+        return Err(format!("healthy readiness rejected: {ready:?}"));
+    }
+    let m_len = monitor.milestones().len() as u64 + rng.range(1, 5);
+    *digest = fnv(*digest, &m_len.to_le_bytes());
     Ok(())
 }
 
