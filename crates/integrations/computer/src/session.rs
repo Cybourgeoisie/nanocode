@@ -80,7 +80,11 @@ impl AstraProfile {
     }
 
     #[must_use]
-    pub const fn detail_for_step(&self, precision_needed: bool, consecutive_unchanged: u32) -> ImageDetailMode {
+    pub const fn detail_for_step(
+        &self,
+        precision_needed: bool,
+        consecutive_unchanged: u32,
+    ) -> ImageDetailMode {
         if precision_needed || consecutive_unchanged >= 2 {
             self.precision_image_detail
         } else {
@@ -250,27 +254,35 @@ impl HudEvent {
                 transport,
                 pid,
                 window_id,
-            } => json!({"event": "session_started", "model": model, "transport": transport, "pid": pid, "window_id": window_id}),
+            } => {
+                json!({"event": "session_started", "model": model, "transport": transport, "pid": pid, "window_id": window_id})
+            }
             Self::FrameCaptured {
                 seq,
                 source,
                 changed,
                 latency_ms,
                 dropped_superseded,
-            } => json!({"event": "frame_captured", "seq": seq, "source": source.name(), "changed": changed, "latency_ms": latency_ms, "dropped_superseded": dropped_superseded}),
+            } => {
+                json!({"event": "frame_captured", "seq": seq, "source": source.name(), "changed": changed, "latency_ms": latency_ms, "dropped_superseded": dropped_superseded})
+            }
             Self::ActionDispatched {
                 step,
                 tool,
                 fused_observe,
                 elapsed_ms,
-            } => json!({"event": "action_dispatched", "step": step, "tool": tool, "fused_observe": fused_observe, "elapsed_ms": elapsed_ms}),
+            } => {
+                json!({"event": "action_dispatched", "step": step, "tool": tool, "fused_observe": fused_observe, "elapsed_ms": elapsed_ms})
+            }
             Self::ModelTurn {
                 turn,
                 response_id,
                 incremental,
                 detail,
                 latency_ms,
-            } => json!({"event": "model_turn", "turn": turn, "response_id": response_id, "incremental": incremental, "detail": detail.as_str(), "latency_ms": latency_ms}),
+            } => {
+                json!({"event": "model_turn", "turn": turn, "response_id": response_id, "incremental": incremental, "detail": detail.as_str(), "latency_ms": latency_ms})
+            }
             Self::SteerApplied { kind, summary } => {
                 json!({"event": "steer_applied", "kind": kind, "summary": summary})
             }
@@ -283,7 +295,9 @@ impl HudEvent {
             Self::FocusLost {
                 expected_pid,
                 actual_pid,
-            } => json!({"event": "focus_lost", "expected_pid": expected_pid, "actual_pid": actual_pid}),
+            } => {
+                json!({"event": "focus_lost", "expected_pid": expected_pid, "actual_pid": actual_pid})
+            }
             Self::Completed {
                 steps,
                 driver_latency,
@@ -311,7 +325,8 @@ pub fn encode_wav_data_url(wav_bytes: &[u8]) -> String {
 #[must_use]
 pub fn synth_pcm_wav(duration_ms: u32, freq_hz: u32) -> Vec<u8> {
     let sample_rate: u32 = 16_000;
-    let samples = ((u64::from(sample_rate) * u64::from(duration_ms.clamp(20, 5_000))) / 1000) as usize;
+    let samples =
+        ((u64::from(sample_rate) * u64::from(duration_ms.clamp(20, 5_000))) / 1000) as usize;
     let data_len = (samples * 2) as u32;
     let riff_len = 36 + data_len;
     let mut out = Vec::with_capacity(44 + samples * 2);
@@ -395,8 +410,8 @@ impl SidebandCommand {
         if line.len() > SIDEBAND_MAX_BYTES {
             return Err("sideband message exceeds 1 MiB limit".into());
         }
-        let value: Value =
-            serde_json::from_str(line).map_err(|error| format!("invalid sideband JSON: {error}"))?;
+        let value: Value = serde_json::from_str(line)
+            .map_err(|error| format!("invalid sideband JSON: {error}"))?;
         let kind = value["type"]
             .as_str()
             .ok_or("sideband message missing type")?;
@@ -822,7 +837,10 @@ pub fn parse_ink_commands(script: &str) -> Vec<InkAction> {
                             }
                         }
                         "radius" => {
-                            if let Some(v) = rest.get(idx + 1).and_then(|s| parse_ink_finite(s, 0.0, 512.0)) {
+                            if let Some(v) = rest
+                                .get(idx + 1)
+                                .and_then(|s| parse_ink_finite(s, 0.0, 512.0))
+                            {
                                 radius = Some(v);
                                 idx += 2;
                             } else {
@@ -955,7 +973,10 @@ pub fn parse_ink_commands(script: &str) -> Vec<InkAction> {
                 while idx < rest.len() {
                     match rest[idx].to_ascii_lowercase().as_str() {
                         "width" => {
-                            if let Some(v) = rest.get(idx + 1).and_then(|s| parse_ink_finite(s, 0.5, 64.0)) {
+                            if let Some(v) = rest
+                                .get(idx + 1)
+                                .and_then(|s| parse_ink_finite(s, 0.5, 64.0))
+                            {
                                 stroke_width = Some(v);
                                 idx += 2;
                             } else {
@@ -1019,7 +1040,10 @@ pub fn parse_ink_commands(script: &str) -> Vec<InkAction> {
                 while idx < tokens.len() {
                     match tokens[idx].to_ascii_lowercase().as_str() {
                         "width" => {
-                            if let Some(v) = tokens.get(idx + 1).and_then(|s| parse_ink_finite(s, 0.5, 64.0)) {
+                            if let Some(v) = tokens
+                                .get(idx + 1)
+                                .and_then(|s| parse_ink_finite(s, 0.5, 64.0))
+                            {
                                 stroke_width = Some(v);
                                 idx += 2;
                             } else {
@@ -1086,7 +1110,10 @@ pub fn parse_ink_commands(script: &str) -> Vec<InkAction> {
                             }
                         }
                         "width" => {
-                            if let Some(v) = rest.get(idx + 1).and_then(|s| parse_ink_finite(s, 0.5, 64.0)) {
+                            if let Some(v) = rest
+                                .get(idx + 1)
+                                .and_then(|s| parse_ink_finite(s, 0.5, 64.0))
+                            {
                                 stroke_width = Some(v);
                                 idx += 2;
                             } else {
@@ -1150,7 +1177,10 @@ pub fn parse_ink_commands(script: &str) -> Vec<InkAction> {
                             }
                         }
                         "width" => {
-                            if let Some(v) = rest.get(idx + 1).and_then(|s| parse_ink_finite(s, 0.5, 64.0)) {
+                            if let Some(v) = rest
+                                .get(idx + 1)
+                                .and_then(|s| parse_ink_finite(s, 0.5, 64.0))
+                            {
                                 stroke_width = Some(v);
                                 idx += 2;
                             } else {
@@ -1224,7 +1254,11 @@ pub struct LiveSnapshot {
 impl LiveSnapshot {
     #[must_use]
     pub fn meta_json(&self) -> Value {
-        let annotations: Vec<Value> = self.annotations.iter().map(ScreenAnnotation::to_json).collect();
+        let annotations: Vec<Value> = self
+            .annotations
+            .iter()
+            .map(ScreenAnnotation::to_json)
+            .collect();
         let pill = if self.pill_label.is_empty() {
             &self.step_summary
         } else {
@@ -1841,8 +1875,8 @@ impl AstraWireSession {
                         .as_str()
                         .unwrap_or_default()
                         .to_owned();
-                    let already = !cid.is_empty()
-                        && self.dispatched_call_ids.iter().any(|seen| seen == &cid);
+                    let already =
+                        !cid.is_empty() && self.dispatched_call_ids.iter().any(|seen| seen == &cid);
                     if !already || sim::mutated(sim::Mutation::DuplicateStreamedToolCall) {
                         if !cid.is_empty() {
                             self.dispatched_call_ids.push(cid);

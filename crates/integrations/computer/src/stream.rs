@@ -1388,14 +1388,20 @@ pub fn step_line(action: &str, app_name: &str, args: &serde_json::Value) -> Stri
         "press_key" => format!("Pressed key in {target}"),
         "type_text" => {
             if sim::mutated(sim::Mutation::LeakTypedTextInHud) {
-                format!("Typed {} in {target}", args["text"].as_str().unwrap_or_default())
+                format!(
+                    "Typed {} in {target}",
+                    args["text"].as_str().unwrap_or_default()
+                )
             } else {
                 format!("Typed text in {target}")
             }
         }
         "paste" => {
             if sim::mutated(sim::Mutation::LeakTypedTextInHud) {
-                format!("Pasted {} in {target}", args["text"].as_str().unwrap_or_default())
+                format!(
+                    "Pasted {} in {target}",
+                    args["text"].as_str().unwrap_or_default()
+                )
             } else {
                 format!("Pasted text in {target}")
             }
@@ -1459,7 +1465,11 @@ impl InputQuietGuard {
     }
 
     #[must_use]
-    pub fn with_windows(click_quiet_ms: u64, pointer_quiet_ms: u64, keyboard_quiet_ms: u64) -> Self {
+    pub fn with_windows(
+        click_quiet_ms: u64,
+        pointer_quiet_ms: u64,
+        keyboard_quiet_ms: u64,
+    ) -> Self {
         Self {
             state: Atom::new(QuietState::default()),
             click_quiet_ms,
@@ -1496,23 +1506,12 @@ impl InputQuietGuard {
         }
         let state = self.state.read(|s| *s);
         let until = match action {
-            "observe"
-            | "list_apps"
-            | "list_windows"
-            | "screen_annotate"
-            | "stream_status"
-            | "interrupt"
-            | "resume"
-            | "turn_ended" => 0,
+            "observe" | "list_apps" | "list_windows" | "screen_annotate" | "stream_status"
+            | "interrupt" | "resume" | "turn_ended" => 0,
             "click" | "drag" | "scroll" | "pointer" | "move" | "mouse" => {
                 state.click_until_ms.max(state.pointer_until_ms)
             }
-            "type_text"
-            | "press_key"
-            | "paste"
-            | "keyboard"
-            | "key"
-            | "set_value"
+            "type_text" | "press_key" | "paste" | "keyboard" | "key" | "set_value"
             | "select_text" => state.keyboard_until_ms.max(state.click_until_ms),
             _ => state
                 .click_until_ms

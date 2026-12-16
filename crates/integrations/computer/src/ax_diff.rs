@@ -75,7 +75,8 @@ impl AxDiffEngine {
     pub fn update(&mut self, pid: i64, nodes: Vec<AxNode>, disable_diff: bool) -> AxDiffResult {
         let node_count = nodes.len();
         let prev = self.snapshots.get(&pid);
-        let force_full = disable_diff || crate::stream::sim::mutated(crate::stream::sim::Mutation::SkipAxDiff);
+        let force_full =
+            disable_diff || crate::stream::sim::mutated(crate::stream::sim::Mutation::SkipAxDiff);
         let result = match prev {
             Some(previous) if !force_full => Self::compute_diff(previous, &nodes),
             _ => {
@@ -239,8 +240,16 @@ mod tests {
         assert_eq!(edited.added, 1);
         assert_eq!(edited.modified, 1);
         assert_eq!(edited.removed, 0);
-        assert!(edited.text.contains("~ [1] TextField \"Title\" value=\"Shipped\""));
-        assert!(edited.text.contains("+ [2] StaticText \"Done\" value=\"OK\""));
+        assert!(
+            edited
+                .text
+                .contains("~ [1] TextField \"Title\" value=\"Shipped\"")
+        );
+        assert!(
+            edited
+                .text
+                .contains("+ [2] StaticText \"Done\" value=\"OK\"")
+        );
         assert_eq!(engine.lookup(42, 1).unwrap().value, "Shipped");
     }
 }

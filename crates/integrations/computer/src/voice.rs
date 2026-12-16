@@ -506,11 +506,7 @@ impl VoicePipe {
     }
 
     #[must_use]
-    pub fn session_context_append_events(
-        &self,
-        channel: HandoffChannel,
-        text: &str,
-    ) -> Vec<Value> {
+    pub fn session_context_append_events(&self, channel: HandoffChannel, text: &str) -> Vec<Value> {
         let chunks = chunk_utf8_bytes(text, CONTEXT_APPEND_MAX_BYTES);
         let events: Vec<Value> = chunks
             .into_iter()
@@ -532,9 +528,7 @@ impl VoicePipe {
         let cfg = self.state.read(|state| state.config.clone());
         if !cfg.enabled {
             if sim::mutated(sim::Mutation::CoupleVoiceToHeadless) {
-                return Err(
-                    "Headless mode must not require audio or emit PCM frames.".into(),
-                );
+                return Err("Headless mode must not require audio or emit PCM frames.".into());
             }
             return Ok(None);
         }
@@ -544,7 +538,8 @@ impl VoicePipe {
         if pcm16.is_empty() {
             return Ok(None);
         }
-        self.state.update(|state| state.stats.audio_chunks_sent += 1);
+        self.state
+            .update(|state| state.stats.audio_chunks_sent += 1);
         Ok(Some(json!({
             "type": "input_audio_buffer.append",
             "audio": STANDARD.encode(pcm16),
@@ -627,7 +622,10 @@ impl VoicePipe {
                 let barge_in = self.state.read(|state| state.config.barge_in_interrupt);
                 if barge_in && !sim::mutated(sim::Mutation::IgnoreVoiceBargeIn) {
                     gate.interrupt(InterruptReason::UserVoiceBargeIn);
-                    steers.push(SteerEvent::Takeover(InterruptReason::UserVoiceBargeIn), gate);
+                    steers.push(
+                        SteerEvent::Takeover(InterruptReason::UserVoiceBargeIn),
+                        gate,
+                    );
                     self.state.update(|state| state.stats.barge_ins += 1);
                     return VoiceAction::BargeInInterrupt {
                         reason: InterruptReason::UserVoiceBargeIn,
@@ -1257,7 +1255,8 @@ mod tests {
         );
 
         let big = "a".repeat(1200);
-        let events = voice.delegation_context_append_events("del-42", HandoffChannel::Commentary, &big);
+        let events =
+            voice.delegation_context_append_events("del-42", HandoffChannel::Commentary, &big);
         assert_eq!(events.len(), 3);
         assert_eq!(events[0]["type"], "delegation.context.append");
         assert_eq!(events[0]["delegation_id"], "del-42");
