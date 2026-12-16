@@ -109,9 +109,6 @@ pub async fn command(words: Vec<String>, clients: ModelClients, home: PathBuf) -
 }
 
 pub async fn run(words: &[String], clients: &ModelClients, home: &Path) -> Result<String> {
-    if let Some(tempo) = clients.tempo_models() {
-        tempo.load().await;
-    }
     clients.listed().await?;
     let current = load(home).await?;
     let mut report = String::new();
@@ -391,20 +388,7 @@ fn effective_model(
         };
         return Ok((Source::Saved, resolved));
     }
-    let harness = defaults.harness()?;
-    if matches!(harness, None | Some(HarnessArg::Codex))
-        && let Some(model) = clients.codex_models().transpose()?.and_then(<[_]>::first)
-    {
-        let source = if clients.codex_listing_url().is_some() {
-            Source::Listed
-        } else if harness.is_some() {
-            Source::Harness
-        } else {
-            Source::BuiltIn
-        };
-        return Ok((source, ModelSelection::Codex(*model)));
-    }
-    Ok(match harness {
+    let (source, model) = match defaults.harness()? {
         Some(HarnessArg::Antigravity) => (
             Source::Harness,
             nanocode::antigravity::AntigravityHarness::selection(
@@ -415,12 +399,20 @@ fn effective_model(
             Source::Harness,
             nanocode::pi::PiHarness::selection(nanocode::pi::DEFAULT_MODEL),
         ),
-        Some(harness) => (Source::Harness, family(harness).default_model()),
-        None => (
-            Source::BuiltIn,
-            nanocode::HarnessFamily::Claude.default_model(),
+        Some(harness) => (
+            Source::Harness,
+            clients.default_model(Some(&family(harness)))?,
         ),
-    })
+        None => (Source::BuiltIn, clients.default_model(None)?),
+    };
+    let source = if model.family() == nanocode::HarnessFamily::Codex
+        && clients.codex_listing_url().is_some()
+    {
+        Source::Listed
+    } else {
+        source
+    };
+    Ok((source, model))
 }
 
 fn show(
