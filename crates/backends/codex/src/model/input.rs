@@ -115,6 +115,7 @@ const PERSISTENT_MODE_REPLACEMENT_NOTICE: &str = "These persistent-mode instruct
 const PERSISTENT_MODE_REMOVAL_NOTICE: &str =
     "The previously provided persistent-mode instructions no longer apply.";
 const PERSISTENT_MODE_ASYNC_MESSAGE_TOOL: &str = "functions.send_user_message_async";
+const PERSISTENT_MODE_UP_NEXT: &str = "Call `update_up_next` before sleep. Immediately before sleeping, set a concise casual first-person description of what you will do after waking; include history_summary only when meaningful progress occurred. Clear Up Next when active work resumes.\n\n";
 pub(in crate::model) const PERSISTENT_MODE_OPEN: &str = "<persistent_mode>\n";
 pub(in crate::model) const PERSISTENT_MODE_CLOSE: &str = "\n</persistent_mode>";
 
@@ -128,6 +129,7 @@ pub(in crate::model) fn persistent_mode_instructions(
     Some(
         ModelConfig::persistent_instructions(config.model)?
             .trim()
+            .replace(PERSISTENT_MODE_UP_NEXT, "")
             .replace("{{ approval_request_channel }}", "")
             .replace(
                 "{{ async_message_tool }}",
