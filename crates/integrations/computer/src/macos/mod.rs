@@ -126,9 +126,7 @@ pub(crate) fn launch_app(wanted: &str) -> Result<App, String> {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    Err(format!(
-        "{trimmed} did not appear in running apps after launch"
-    ))
+    Err(format!("{trimmed} did not appear in running apps after launch"))
 }
 
 pub(crate) fn list_windows(wanted_pid: Option<i64>) -> Vec<WindowInfo> {
